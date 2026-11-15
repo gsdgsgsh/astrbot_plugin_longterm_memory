@@ -93,6 +93,7 @@ main{padding:18px;max-width:1080px;margin:0 auto}
 .jobbar{position:fixed;left:16px;bottom:16px;z-index:998;display:flex;align-items:center;gap:12px;
   background:var(--surface2);border:1px solid var(--border);border-radius:10px;padding:9px 14px;
   font-size:12px;box-shadow:0 6px 20px rgba(0,0,0,.3);min-width:330px;max-width:62vw}
+.jobbar[hidden]{display:none}
 .jobbar .bar-track{min-width:110px}
 .badge.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 45%,transparent)}
 .kv{display:flex;gap:10px;font-size:13px;padding:3px 0}

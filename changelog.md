@@ -1,5 +1,14 @@
 > 版本发布日期以 GitHub Release 页为准，此处只记录版本号与变更内容。
 
+1.0.2 修复嵌入客户端失效与进度条残留
+
+修复：
+
+- **嵌入永久失败**（`RuntimeError: Cannot send a request, as the client has been closed.`）：插件缓存了 Embedding Provider 实例，而 AstrBot 在保存配置 / 重载 Provider 后会关闭旧实例的 HTTP 客户端。此后所有嵌入请求都会失败且**无法自愈**（只能重载插件）。现在会识别这类错误，丢弃缓存、重新获取 Provider，并自动重试同一批（最多重建一次，不会死循环）；Rerank 同样处理
+- **启动时把 None 永久缓存**：Provider 解析失败时不再标记缓存有效，之后可自动重新获取（此前若插件先于 Provider 就绪加载，会一直报「未找到可用的 Embedding Provider」）
+- **「批量补嵌」进度条任务结束后不消失**：`.jobbar{display:flex}` 覆盖了 `hidden` 属性的隐藏效果，任务完成后进度条会一直停在最后状态（如 `0 / 3 · 成功 0，失败 0`）。现补 `.jobbar[hidden]` 规则 + 内联 `display` 双保险，并让轮询在任务结束、接口连续失败、页面刷新后三种情况下都能正确收起
+
+---
 1.0.1 修复画像更新超时与 token 浪费
 
 修复：

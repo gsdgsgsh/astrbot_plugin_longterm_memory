@@ -477,9 +477,16 @@ function deleteFailed(scope) {
 
 function pollJobs() {
   if (jobPoll) return;
+  var fails = 0;
   jobPoll = setInterval(async function () {
     var st;
-    try { st = await apiGet("job/status"); } catch (e) { return; }
+    try { st = await apiGet("job/status"); fails = 0; }
+    catch (e) {
+      // 接口持续失败时不能无限轮询——否则进度条会永远停在最后状态
+      fails += 1;
+      if (fails >= 5) { clearInterval(jobPoll); jobPoll = null; hideJobBar(); }
+      return;
+    }
     var jobs = (st && st.jobs) || {};
     var running = null;
     ["reorg", "profile", "affection", "embed"].forEach(function (n) {
@@ -489,15 +496,17 @@ function pollJobs() {
     if (running) { showJobBar(running.name, running.job); return; }
 
     clearInterval(jobPoll); jobPoll = null;
-    ["embed", "profile", "reorg", "affection"].forEach(function (n) {
-      var j = jobs[n];
-      if (!j || !watchedJobs[n]) return;
-      delete watchedJobs[n];
-      var msg = j.message ||
-        ("任务结束：成功 " + (j.ok || 0) + " / 失败 " + (j.failed || 0));
-      if (j.error) msg += "（" + j.error + "）";
-      showToast(msg, (j.failed || j.error) ? "err" : "ok");
-    });
+    try {
+      ["embed", "profile", "reorg", "affection"].forEach(function (n) {
+        var j = jobs[n];
+        if (!j || !watchedJobs[n]) return;
+        delete watchedJobs[n];
+        var msg = j.message ||
+          ("任务结束：成功 " + (j.ok || 0) + " / 失败 " + (j.failed || 0));
+        if (j.error) msg += "（" + j.error + "）";
+        showToast(msg, (j.failed || j.error) ? "err" : "ok");
+      });
+    } catch (e) { /* toast 出错也不能让进度条卡住 */ }
     setTimeout(hideJobBar, 2500);
     try { await loadScopes(); } catch (e) {}
     render();
@@ -510,6 +519,7 @@ function showJobBar(name, st) {
   var bar = document.getElementById("jobBar");
   if (!bar) return;
   bar.hidden = false;
+  bar.style.display = "";  // 清掉 hideJobBar 写的内联 none，恢复样式表默认（flex）
   var total = st.total || 0, done = st.done || 0;
   var pct = total ? Math.min(100, (done / total) * 100) : (st.running ? 5 : 100);
   var text = st.message || "";
@@ -524,7 +534,11 @@ function showJobBar(name, st) {
 }
 function hideJobBar() {
   var bar = document.getElementById("jobBar");
-  if (bar) bar.hidden = true;
+  if (!bar) return;
+  bar.hidden = true;
+  // hidden 属性靠 UA 的 [hidden]{display:none} 生效，会被 .jobbar{display:flex} 覆盖，
+  // 必须同时写内联 display，否则进度条永远藏在界面上（任务结束后文字停在最后状态）
+  bar.style.display = "none";
 }
 
 /* ---------- 嵌入诊断面板 ---------- */
@@ -1070,7 +1084,7 @@ var RECOMMENDED_KEYS = [
   "affection_ema_alpha", "affection_difficulty_divisor", "affection_daily_cap",
   "affection_eval_cooldown_seconds", "profile_max_chars",
   "memory_eviction_strategy", "retrieve_diversity_lambda",
-  "summary_topic_boundary_enabled", "llm_timeout_seconds",
+  "summary_topic_boundary_enabled",
 ];
 
 function paintCfg() {
@@ -1275,6 +1289,7 @@ async function boot() {
       }
     }
     if (Object.keys(watchedJobs).length) pollJobs();
+    else hideJobBar();  // 没有在跑的任务：确保不残留上一次的进度条
   } catch (e) { /* 忽略 */ }
 }
 boot();

@@ -1,6 +1,4 @@
-<p align="center"><img src="logo.png" width="96" alt="长期记忆插件 logo"></p>
-
-# 🧠 长期记忆插件 v1.0.1
+# 🧠 长期记忆插件 v1.0.2
 
 为 AstrBot 提供长期记忆能力。自动总结对话、向量检索相关记忆、构建用户画像、追踪好感度——让机器人真正"记住"每个用户。
 
@@ -130,7 +128,7 @@
 | `chromadb_enabled` | `false` | 启用 ChromaDB 向量后端（需 `pip install chromadb`） |
 | `max_single_memory_chars` | `200` | 单条记忆注入最大字符数 |
 | `max_memory_context_length` | `2000` | 注入的记忆上下文总长上限（字符） |
-| `llm_timeout_seconds` | `120` | LLM 调用超时（秒）。单批结构化输出较慢，60 容易超时 |
+| `llm_timeout_seconds` | `60` | LLM 调用超时（秒） |
 | `llm_max_retries` | `2` | LLM 调用失败重试次数 |
 
 ### 📦 总结设置
@@ -312,7 +310,7 @@ docker logs <容器名> 2>&1 | grep -iE "Cleared KV data|Deleted persistent data
 
 ## 📄 许可证
 
-[MIT](./LICENSE) © 2026 gsdgsgsh
+[MIT](./LICENSE) © 2026 Super Z
 
 ## 🤝 贡献
 

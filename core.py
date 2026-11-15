@@ -35,6 +35,19 @@ _RETRIEVE_CACHE_MAX = 128
 _RETRIEVE_TIMEOUT = 2.0
 # Embedding 单次请求的最大文本条数（分片上限）
 _EMBED_CHUNK = 16
+
+
+def _is_closed_client_error(exc: BaseException) -> bool:
+    """判断是否为"HTTP 客户端已关闭"类错误。
+
+    AstrBot 保存配置/重载 Provider 时会重建 Provider 实例（旧的 httpx 客户端被 close）。
+    本插件缓存了 Provider 实例，继续向旧实例发请求就会抛：
+        RuntimeError: Cannot send a request, as the client has been closed.
+    这类错误重试同一个实例没用，必须丢弃缓存、重新获取 Provider。
+    """
+    if not isinstance(exc, RuntimeError):
+        return False
+    return "closed" in str(exc).lower()
 # 缓冲区硬上限（条，约 100 轮对话），防止 LLM 持续故障时无限累积
 _MAX_BUFFER_ENTRIES = 200
 # 每类 scope 数据缓存的最大条目数（防长期运行内存增长，超出淘汰最旧）
@@ -344,48 +357,66 @@ class CoreMixin:
                         add(pid)
         return ids
 
+    def _invalidate_embedding_provider(self):
+        """丢弃缓存的 Embedding Provider 实例。
+
+        AstrBot 重建 Provider 后，缓存实例的 HTTP 客户端已被关闭，
+        继续复用会一直报 RuntimeError（client has been closed）且无法自愈。
+        """
+        self._embedding_provider = None
+        self._embedding_provider_loaded = False
+
     def _get_embedding_provider(self):
         if self._embedding_provider_loaded:
             return self._embedding_provider
-        self._embedding_provider_loaded = True
         try:
             emb_id = self._get_config("embedding_provider_id", "")
             if emb_id:
                 p = self._try_get_provider_by_id(emb_id)
                 if p and callable(getattr(p, "get_embeddings", None)):
                     self._embedding_provider = p
+                    self._embedding_provider_loaded = True
                     return p
             # 官方来源：Context.get_all_embedding_providers() / pm.embedding_provider_insts
             for p in self._iter_instances(("embedding_provider_insts",)):
                 if callable(getattr(p, "get_embeddings", None)):
                     self._embedding_provider = p
+                    self._embedding_provider_loaded = True
                     return p
             # 兜底：inst_map 扫描
             p = self._try_get_embedding_from_inst_map(emb_id)
             if p:
                 self._embedding_provider = p
+                self._embedding_provider_loaded = True
                 return p
+            # 注意：这里**不**标记 loaded——否则启动时 Provider 未就绪会把 None 永久缓存
             return None
         except Exception as e:
             logger.warning(f"[长期记忆] 获取 Embedding Provider 出错: {e}")
             return None
+
+    def _invalidate_rerank_provider(self):
+        """丢弃缓存的 Rerank Provider 实例（原因同 _invalidate_embedding_provider）。"""
+        self._rerank_provider = None
+        self._rerank_provider_loaded = False
 
     def _get_rerank_provider(self):
         if not self._get_config("enable_rerank", False):
             return None
         if self._rerank_provider_loaded:
             return self._rerank_provider
-        self._rerank_provider_loaded = True
         try:
             rerank_id = self._get_config("rerank_provider_id", "")
             if rerank_id:
                 p = self._try_get_provider_by_id(rerank_id)
                 if p and callable(getattr(p, "rerank", None)):
                     self._rerank_provider = p
+                    self._rerank_provider_loaded = True
                     return p
             for p in self._iter_instances(("rerank_provider_insts",)):
                 if callable(getattr(p, "rerank", None)):
                     self._rerank_provider = p
+                    self._rerank_provider_loaded = True
                     return p
             return None
         except Exception as e:
@@ -743,10 +774,12 @@ class CoreMixin:
         # 分片请求：多数 Embedding 服务对单次批量有上限（常见 32/64/128），
         # 一次性提交上百条很容易超限或被服务端截断，导致"数量不匹配"。
         failed_chunks = 0
+        rebuilt = False  # Provider 被重建过只需重建一次，避免死循环
         for start in range(0, len(payload), _EMBED_CHUNK):
             chunk = payload[start:start + _EMBED_CHUNK]
             got = None
-            for attempt in range(max_retries + 1):
+            attempt = 0
+            while attempt <= max_retries:
                 try:
                     res = await provider.get_embeddings(list(chunk))
                     if res and len(res) == len(chunk):
@@ -757,9 +790,24 @@ class CoreMixin:
                     )
                 except Exception as e:
                     self._embed_last_error = f"{type(e).__name__}: {e}"
+                    if _is_closed_client_error(e) and not rebuilt:
+                        rebuilt = True
+                        self._invalidate_embedding_provider()
+                        provider = self._get_embedding_provider()
+                        if provider is None:
+                            logger.warning(
+                                "[长期记忆] Embedding 客户端已关闭且重建 Provider 失败，跳过本次嵌入"
+                            )
+                            break
+                        logger.warning(
+                            "[长期记忆] Embedding 客户端已被关闭（AstrBot 重建过 Provider），"
+                            "已重新获取 Provider 并重试同一批"
+                        )
+                        continue  # 不消耗重试次数
                     logger.warning(f"[长期记忆] Embedding 批次失败 (attempt {attempt+1}): {e}")
                     if attempt < max_retries:
                         await asyncio.sleep(1)
+                attempt += 1
             if not got:
                 failed_chunks += 1
                 continue
@@ -868,7 +916,21 @@ class CoreMixin:
         if rerank and len(scored) > 1:
             docs = [it[0]["text"] for it in scored[:top_k * 2]]
             try:
-                rr = await rerank.rerank(query=query_text, documents=docs)
+                try:
+                    rr = await rerank.rerank(query=query_text, documents=docs)
+                except Exception as _re:
+                    if _is_closed_client_error(_re):
+                        # Rerank Provider 的 HTTP 客户端也被重建过：重建后重试一次
+                        self._invalidate_rerank_provider()
+                        rerank = self._get_rerank_provider()
+                        if rerank is None:
+                            raise
+                        logger.warning(
+                            "[长期记忆] Rerank 客户端已被关闭（AstrBot 重建过 Provider），已重新获取并重试"
+                        )
+                        rr = await rerank.rerank(query=query_text, documents=docs)
+                    else:
+                        raise
                 if rr and hasattr(rr, "results"):
                     reranked = []
                     for r in rr.results:
