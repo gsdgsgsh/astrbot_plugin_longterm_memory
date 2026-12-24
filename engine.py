@@ -7,6 +7,16 @@ import uuid
 
 from astrbot.api import logger
 
+from .brain import estimate_emotion
+from .timeutil import (
+    extract_time_hint,
+    extract_time_hints,
+    is_flashback,
+    normalize_narrative_date,
+    resolve_narrative_date,
+    resolve_narrative_datetime,
+)
+
 # ===== 话题边界（总结触发）=====
 # 对话收尾语：出现即视为天然的话题边界，此刻总结不会把话题切两半。
 _CLOSURE_RE = re.compile(
@@ -32,7 +42,7 @@ _CONTINUITY_WINDOW = 8
 _CONTINUITY_WINDOW_BACKREF = 15
 
 # 画像更新失败退避：超时/异常后按指数退避，避免"每条消息都重试同一个大 prompt"。
-# 实测一次画像更新 prompt 约 3~5k 字符（≈3.5k tokens），Provider 忙时必然超时，
+# 一次画像更新 prompt 约 3~5k 字符（≈3.5k tokens），Provider 忙时必然超时，
 # 若不做退避会形成死循环——每次 60s 超时 + 全量重发，纯烧 token。
 _PROFILE_BACKOFF_BASE = 120.0
 _PROFILE_BACKOFF_MAX = 1800.0
@@ -105,11 +115,23 @@ class EngineMixin:
                 imp = 3
             tags = d.get("tags")
             topic = str(d.get("topic", "") or "").strip()
+            # 杏仁核：LLM 给了就用；没给就用规则兜底
+            heur_a, heur_v = estimate_emotion(s)
+            try:
+                arousal = float(d["arousal"])
+            except (KeyError, TypeError, ValueError):
+                arousal = heur_a
+            try:
+                valence = float(d["valence"])
+            except (KeyError, TypeError, ValueError):
+                valence = heur_v
             return {
                 "summary": s,
                 "importance": max(1, min(5, imp)),
                 "tags": tags if isinstance(tags, list) else ([topic] if topic else []),
                 "narrative_time": str(d.get("narrative_time", "") or "").strip(),
+                "arousal": max(0.0, min(1.0, arousal)),
+                "valence": max(-1.0, min(1.0, valence)),
             }
 
         parsed_list = []
@@ -139,16 +161,50 @@ class EngineMixin:
 
         # 没有任何结构化容器 → 回退为整段文本作为一条
         t = (text or "").strip()
-        return [{"summary": t, "importance": 3, "tags": [], "narrative_time": ""}] if t else []
+        heur_a, heur_v = estimate_emotion(t)
+        return [{"summary": t, "importance": 3, "tags": [], "narrative_time": "",
+                 "arousal": heur_a, "valence": heur_v}] if t else []
+
+    def _memory_person_first_third(self) -> bool:
+        # first_third：用户=他/她，角色/助手=你（与人格提示词里的「你」一致）
+        # first_second 是上一版的旧值，按同样规则兼容。
+        mode = str(self._get_config("memory_person", "third") or "third").lower()
+        return mode in ("first_third", "first_second")
+
+    def _normalize_memory_person(self, text: str) -> str:
+        """人称兜底：用户一律他/她，角色/助手一律你（与人格提示词里的你一致）。"""
+        s = str(text or "")
+        if not self._memory_person_first_third():
+            return s
+        s = s.replace("用户", "他/她").replace("助手", "你").replace("AI", "你")
+        s = s.replace("我", "你")
+        return s
 
     def _build_enhanced_prompt(self, template: str, dialog_text: str, known: list = None,
-                               backref: bool = False) -> str:
+                               backref: bool = False, narrative_anchor: str = "",
+                               time_hint: str = "", time_hints: list = None) -> str:
         """构建总结 prompt：注入已有记忆（用于话题衔接）并附加强制按话题拆分的输出要求。
 
         为什么需要"已有记忆"：模型看重的是"避免重复"和"续写同一话题"。
         缺少它时，一个跨越多轮的话题会被切成前后两条互不相干的总结。
         """
         prompt = template.replace("{对话历史}", dialog_text)
+
+        if narrative_anchor:
+            prompt += (
+                f"\n\n【当前故事时间锚点】{narrative_anchor}。"
+                "如果对话是角色扮演/小说剧情，本轮出现的「三天后」「次日」等相对时间，"
+                "请以这个故事时间为锚点理解，不要按现实日期理解。"
+            )
+        hints = [str(x).strip() for x in (time_hints or []) if str(x).strip()]
+        if time_hint and time_hint not in hints:
+            hints.insert(0, time_hint)
+        if hints:
+            prompt += (
+                "\n【本轮检测到的括号时间跳跃】" + "；".join(hints[:8]) + "。"
+                "这些是角色扮演的剧情时间推进，必须反映到对应条目的 narrative_time 中，"
+                "不要当成普通括号动作忽略。"
+            )
 
         if known:
             ctx = "\n".join(f"- {t}" for t in known)
@@ -167,9 +223,13 @@ class EngineMixin:
             )
 
         imp_on = self._get_config("memory_importance_enabled", True)
+        amygdala_on = self._brain_on() and bool(self._get_config("brain_amygdala_enabled", True))
         fields = ['"summary": "该话题的完整信息"', '"topic": "话题标签(不超过8字)"']
         if imp_on:
             fields.append('"importance": 3')
+        if amygdala_on:
+            fields.append('"arousal": 0.0')
+            fields.append('"valence": 0.0')
         fields.append('"narrative_time": ""')
 
         prompt += (
@@ -179,12 +239,60 @@ class EngineMixin:
             "1. 不同话题（不同人物 / 不同事件 / 不同领域）必须拆成不同条目；\n"
             "2. 每条必须**自包含**、可独立理解，禁止出现「同上」「该话题」「上述」等指代；\n"
             "3. 同一话题若已存在于【已有记忆】，请融合成一条，不要产生两条相近记忆；\n"
-            "4. 没有值得长期记住的信息时，输出 {\"memories\": []}。"
+            "4. 只记录用户/角色**明确说过**的信息；不要记录助手的建议、分析、追问或推测，"
+            "禁止出现「助手建议」「用户尚未说明」「背景张力」「此前对话中」等元信息；\n"
+            "5. 每条尽量精炼（建议不超过 120 字），只保留人物/时间/数字/偏好/约定/变化等事实；\n"
+            "6. 计划或偏好发生变化时，只写**变更后的最终状态**（可注明「原计划 X 取消/改为 Y」），"
+            "不要把已取消的旧计划写成当前计划；\n"
+            "7. 没有值得长期记住的信息时，输出 {\"memories\": []}。"
         )
         if imp_on:
-            prompt += "\nimportance: 1-5 整数（5=极其重要如姓名/联系方式/重大事件，3=一般偏好/习惯，1=琐碎信息）"
-        prompt += "\nnarrative_time: 对话中角色扮演/故事所处的叙事时间。优先提取用户明确提到的时间（如「7月21日周一下午」「圣诞夜」「2024年3月」），若只有相对时间（如「下周五」）则照写，没有特殊时间上下文则留空"
+            prompt += (
+            "\nimportance: 1-5 整数。"
+            "5=身份/健康/安全硬事实（姓名、生日、住址、电话、过敏/疾病、家人/伴侣、重要约定）；"
+            "4=长期职业/城市/目标/重要关系；"
+            "3=一般偏好/习惯；"
+            "2=近期状态/一次性事件；"
+            "1=琐碎信息"
+        )
+        if amygdala_on:
+            prompt += (
+                "\narousal: 0.0-1.0 情绪唤醒（0=平静，1=极强烈；吵架/崩溃/惊喜/害怕等高分）"
+                "\nvalence: -1.0~1.0 情绪效价（负=难过/愤怒/恐惧，0=中性，正=开心/期待/感动）"
+            )
+        prompt += "\nnarrative_time: 对话中角色扮演/故事所处的叙事时间。优先提取用户明确提到的时间（如「7月21日周一下午」「圣诞夜」「2024年3月」），若只有相对时间（如「下周五」）则照写，没有特殊时间上下文则留空。能写成 YYYY-MM-DD / YYYY-MM 的尽量写成绝对日期。特别注意：角色扮演中用括号/旁白表示的时间跳跃（如「（三天后）」「(次日)」「（时间跳转：一周后）」「（第二天）」）也是叙事时间，必须提取；直接写节日（如圣诞节、平安夜、春节、中秋、国庆）也要提取，带「平安夜次日」「圣诞节三天后」这类偏移时保留完整说法；若上方给了当前故事时间锚点，相对时间要相对该锚点理解。"
+        if self._memory_person_first_third():
+            prompt += (
+                "\n\n【人称要求（最高优先级，必须遵守）】\n"
+                "- 用「你」指代角色/助手（也就是 AI/你自己），与人格提示词里的「你」保持一致；"
+                "用「他」或「她」指代用户/对方（按已知性别选择；不知道时用「TA」或「对方」）。\n"
+                "- 绝对不要用「你」指代用户：人格提示词里的「你」指的是角色/助手，再用「你」指用户会冲突；"
+                "也不要用「我」指代角色/助手。\n"
+                "- 不要用「用户」「助手」「AI」「角色」这类标签来写句子；"
+                "可以直接写「他叫阿澈」「她喜欢浅烘手冲」「你答应明天陪她去旧书店」。\n"
+                "- 保留全部事实与说话人关系；示例：他叫阿澈，在成都工作；"
+                "她喜欢浅烘手冲；你答应明天陪她去旧书店。\n"
+                "- 【已有记忆】若是第三人称或“我/你”旧写法，融合时也要转成"
+                "「他/她 + 你」的写法。"
+            )
         return prompt
+    _RELATIVE_TIME_RE = re.compile(r"(前|后|次日|翌日|隔天|隔日|第[一二三四五六七八九十\d]+[天日])")
+
+    def _merge_narrative_time(self, narrative_time: str, hints: list) -> str:
+        """模型只写了节日、却漏掉括号里的“三天后”时，保留偏移信息。"""
+        nt = str(narrative_time or "").strip()
+        hs = [str(x).strip() for x in (hints or []) if str(x).strip()]
+        if not hs:
+            return nt
+        if not nt:
+            return "；".join(hs[:4])
+        if self._RELATIVE_TIME_RE.search(nt):
+            return nt
+        with_offset = next((h for h in hs if self._RELATIVE_TIME_RE.search(h)), "")
+        if with_offset and with_offset not in nt:
+            return f"{nt}；{with_offset}"
+        return nt
+
     # ========== 对话总结 ==========
     async def _summarize_buffer(self, scope_id: str, event=None, buffer: list = None) -> bool:
         """对话总结入口：带防重入保护，同一 scope 同时只允许一个总结任务。
@@ -199,15 +307,64 @@ class EngineMixin:
             return False
         guard.add(scope_id)
         try:
-            return await self._summarize_buffer_locked(scope_id, event, buffer)
+            ok = await self._summarize_buffer_locked(scope_id, event, buffer)
+            if ok:
+                # 慢模型（如 LongCat）总结期间会继续积累消息；成功后再排一次，
+                # 不要等用户下一条消息才想起还有整段 backlog。
+                self._schedule_summary_drain(scope_id)
+            return ok
         finally:
             guard.discard(scope_id)
+
+    def _schedule_summary_drain(self, scope_id: str) -> None:
+        try:
+            coro = self._drain_summary_backlog(scope_id)
+            spawner = getattr(self, "_spawn_summary_task", None)
+            if callable(spawner):
+                spawner(coro)
+            else:
+                asyncio.create_task(coro)
+        except RuntimeError:
+            pass
+
+    async def _drain_summary_backlog(self, scope_id: str) -> None:
+        """总结成功后继续消化 backlog；有界循环，避免无限连锁。"""
+        drains = getattr(self, "_summary_drain_scopes", None)
+        if drains is None:
+            drains = set()
+            self._summary_drain_scopes = drains
+        if scope_id in drains:
+            return
+        drains.add(scope_id)
+        try:
+            for _ in range(8):
+                await asyncio.sleep(1.5)
+                try:
+                    buf = await self._load_buffer(scope_id)
+                except Exception:
+                    return
+                if not buf:
+                    return
+                user_msgs = sum(1 for i in buf if i.get("role") == "user")
+                try:
+                    trigger = int(self._get_config("summary_trigger_rounds", 5))
+                except (TypeError, ValueError):
+                    trigger = 5
+                if user_msgs < max(1, trigger):
+                    return
+                ok = await self._check_and_trigger_summary(scope_id, None, buf)
+                if not ok:
+                    return
+        finally:
+            drains.discard(scope_id)
+
 
     async def _summarize_buffer_locked(self, scope_id: str, event=None, buffer: list = None) -> bool:
         if buffer is None:
             buffer = await self._load_buffer(scope_id)
         if not buffer:
             return False
+        scope_epoch = await self._load_scope_epoch(scope_id)
 
         # 过滤错误消息：排除包含 Python traceback / 异常信息的对话条目
         from .core import _looks_like_error
@@ -284,6 +441,7 @@ class EngineMixin:
 
         # 取最近几条已有总结，供 LLM 做话题衔接：避免同一话题被切成前后两条
         known_texts = []
+        memories = []
         try:
             memories = await self._load_memories(scope_id)
             recent = [m.get("text", "") for m in memories
@@ -292,14 +450,45 @@ class EngineMixin:
             known_texts = [t[:200] for t in recent[-window:]]
         except Exception:
             pass
-        prompt = self._build_enhanced_prompt(template, dialog_text, known_texts, backref)
 
+        # 先确定 UMO，才能读取该机器人/配置文件的真实时间感知设置
         umo = scope_id
         if event:
             try:
                 umo = event.unified_msg_origin
             except Exception:
                 pass
+
+        # 角色扮演的故事时间锚点：优先用显式故事时钟；auto 下再回退到
+        # 最近一条带 narrative_date 的记忆，避免「（三天后）」被锚到真实消息时间。
+        story_state = await self._load_story_state(scope_id)
+        effective_mode = self._effective_story_mode(story_state, umo)
+        narrative_anchor = ""
+        if effective_mode != "real":
+            narrative_anchor = normalize_narrative_date(story_state.get("date", ""))
+        try:
+            dated = []
+            reset_at = float(story_state.get("reset_at") or 0)
+            for m in memories:
+                if m.get("narrative_mode") == "flashback":
+                    continue
+                nd = normalize_narrative_date(m.get("narrative_date", ""))
+                ts = float(m.get("timestamp") or 0)
+                if nd and (not reset_at or ts >= reset_at):
+                    dated.append((ts, nd))
+            if effective_mode != "real" and not narrative_anchor and dated:
+                narrative_anchor = max(dated)[1]
+        except (TypeError, ValueError):
+            pass
+
+        time_hints = extract_time_hints(dialog_text)
+        time_hint = time_hints[0] if time_hints else ""
+        flashback = is_flashback(dialog_text)
+        prompt = self._build_enhanced_prompt(
+            template, dialog_text, known_texts, backref,
+            narrative_anchor=narrative_anchor,
+            time_hint=time_hint, time_hints=time_hints,
+        )
 
         timeout = self._get_config("llm_timeout_seconds", 60)
         max_retries = self._get_config("llm_max_retries", 2)
@@ -322,11 +511,19 @@ class EngineMixin:
                 # 解析结构化输出：可能包含多个话题，逐条存储
                 items = self._parse_summary_items(raw_text)
                 dialog_ids = [i.get("message_id", "") for i in dialog_items if i.get("message_id")]
+                try:
+                    anchor_ts = max(float(i.get("timestamp") or 0) for i in dialog_items)
+                except (TypeError, ValueError):
+                    anchor_ts = time.time()
+                if anchor_ts <= 0:
+                    anchor_ts = time.time()
                 conflict_on = self._get_config("memory_conflict_detection_enabled", True)
                 saved = 0
                 summary = ""
+                latest_date = ""
+                latest_time = ""
                 for it in items:
-                    text_i = it["summary"]
+                    text_i = self._normalize_memory_person(it["summary"])
                     if conflict_on:
                         # 与已有记忆冲突/延续时，可能被合并（返回空串表示不再新增）
                         text_i = await self._detect_and_handle_conflict(
@@ -334,14 +531,44 @@ class EngineMixin:
                         )
                     if not text_i:
                         continue
-                    await self._add_memory(
+                    text_i = self._normalize_memory_person(text_i)
+                    narrative_time_i = str(it.get("narrative_time", "") or "").strip()
+                    narrative_time_i = self._merge_narrative_time(
+                        narrative_time_i, time_hints)
+                    narrative_date, narrative_tod = resolve_narrative_datetime(
+                        narrative_time_i, anchor_ts, narrative_anchor)
+                    narrative_at = (
+                        f"{narrative_date}T{narrative_tod}"
+                        if narrative_date and narrative_tod
+                        else narrative_date
+                    )
+                    added = await self._add_memory(
                         scope_id, text_i, "summary", dialog_ids,
                         importance=it["importance"], tags=it["tags"],
-                        narrative_time=it["narrative_time"],
+                        narrative_time=narrative_time_i,
+                        narrative_date=narrative_date,
+                        narrative_at=narrative_at,
+                        narrative_mode="flashback" if flashback else "",
+                        arousal=it.get("arousal", 0.0),
+                        valence=it.get("valence", 0.0),
+                        scope_epoch=scope_epoch,
                     )
-                    saved += 1
-                    if not summary:
-                        summary = text_i
+                    if narrative_date:
+                        latest_date = narrative_date
+                        latest_time = narrative_tod
+                        if not flashback:
+                            narrative_anchor = narrative_date
+                    if added is not False:
+                        saved += 1
+                        if not summary:
+                            summary = text_i
+                if effective_mode != "real" and latest_date and not flashback:
+                    await self._save_story_state(scope_id, {
+                        "mode": story_state.get("mode") or "auto",
+                        "date": latest_date,
+                        "time": latest_time,
+                        "updated": time.time(),
+                    })
                 if not items:
                     logger.info(f"[长期记忆] 本次对话无值得长期记忆的信息 ({scope_id})")
                 elif not saved:
@@ -353,14 +580,21 @@ class EngineMixin:
                             scope_id,
                             f"[{item['role']}] {item['content']}",
                             "raw",
-                            [item.get("message_id", "")]
+                            [item.get("message_id", "")],
+                            scope_epoch=scope_epoch,
                         )
 
                 async with self._get_buffer_lock(scope_id):
+                    if await self._load_scope_epoch(scope_id) != scope_epoch:
+                        logger.info(f"[长期记忆] 作用域已清空，丢弃过期总结 (scope={scope_id})")
+                        return False
                     buf = await self._load_buffer_internal(scope_id)
                     remain = [i for i in buf if i.get("buf_id") not in summarized_ids]
                     await self._save_buffer_internal(scope_id, remain)
 
+                if await self._load_scope_epoch(scope_id) != scope_epoch:
+                    logger.info(f"[长期记忆] 作用域代际已变化，不更新总结时间 (scope={scope_id})")
+                    return False
                 await self._save_last_summary_time(scope_id, time.time())
                 logger.info(
                     f"[长期记忆] 总结成功 ({scope_id}): 新增 {saved} 条记忆"
@@ -422,7 +656,15 @@ class EngineMixin:
             # 找相似度最高的记忆
             best_idx = max(range(len(sims)), key=lambda i: sims[i])
             best_sim = sims[best_idx]
-            threshold = _CONFLICT_SIM_BACKREF if backref else _CONFLICT_SIM_DEFAULT
+            if backref:
+                threshold = _CONFLICT_SIM_BACKREF
+            else:
+                try:
+                    threshold = float(self._get_config(
+                        "memory_conflict_similarity_threshold", _CONFLICT_SIM_DEFAULT))
+                except (TypeError, ValueError):
+                    threshold = _CONFLICT_SIM_DEFAULT
+                threshold = max(0.5, min(0.99, threshold))
             if best_sim < threshold:
                 return new_summary
 
@@ -473,6 +715,7 @@ class EngineMixin:
                             if m.get("id") == best_mem["id"]:
                                 old = m["text"]
                                 m["text"] = merged
+                                m["evidence_count"] = int(m.get("evidence_count") or 1) + 1
                                 if new_emb:
                                     m["embedding"] = new_emb
                                     m.pop("_embed_failed", None)
@@ -485,6 +728,9 @@ class EngineMixin:
                                     "tags": m.get("tags", []) or [],
                                     "timestamp": m.get("timestamp", time.time()),
                                     "narrative_time": m.get("narrative_time", ""),
+                                    "narrative_date": m.get("narrative_date", ""),
+                                    "narrative_at": m.get("narrative_at", ""),
+                                    "narrative_mode": m.get("narrative_mode", ""),
                                 }
                                 logger.info(
                                     f"[长期记忆] 冲突合并: '{old[:40]}...' → '{merged[:40]}...' "
@@ -614,9 +860,13 @@ class EngineMixin:
                 return {"before": 0, "after": 0, "failed_batches": 0, "ok": False}
             wanted = set(pending_texts)
             targets = [m for m in memories
-                       if (m.get("text") or "").strip() in wanted]
+                       if (m.get("text") or "").strip() in wanted
+                       and not m.get("archived")]
         else:
-            targets = [m for m in memories if m.get("type") == "summary" and (m.get("text") or "").strip()]
+            targets = [m for m in memories
+                       if m.get("type") == "summary"
+                       and (m.get("text") or "").strip()
+                       and not m.get("archived")]
 
         if not targets:
             _set(error="", message="没有可重整的条目")
@@ -627,7 +877,7 @@ class EngineMixin:
 
         # 备份（可回滚）
         try:
-            await self.put_kv_data(self._KV_MEMORIES_BACKUP_PREFIX + scope_id, {
+            await self._save_memory_backup(scope_id, {
                 "timestamp": time.time(),
                 "memories": memories,
             })
@@ -929,7 +1179,7 @@ class EngineMixin:
             return
 
         # ---- 失败退避（指数）----
-        # 注意：不能靠 profile_last_update 来节流——它只在**成功**时写入，
+        # 不能靠 profile_last_update 节流：它只在**成功**时写入，
         # 超时后时间戳不变，下一条消息会立刻重试，形成死循环。
         fail_state = getattr(self, "_profile_fail_state", None)
         if fail_state is None:
@@ -996,12 +1246,55 @@ class EngineMixin:
                 f"(scope={scope_id})"
             )
 
+    def _normalize_profile_output(self, profile: str, memories: list) -> str:
+        """清理证据标记，并兜底保留健康/过敏等硬约束。
+
+        LLM 在长记忆列表里可能漏掉最早的健康约束；这些事实漏掉的代价很高，
+        因此画像生成后做一次确定性检查，缺失时追加到「## 重要约束」。
+        """
+        try:
+            profile = re.sub(r"\[稳定×\d+\]\s*", "", str(profile or "")).strip()
+        except Exception:
+            pass
+        critical = []
+        keywords = ("过敏", "忌口", "禁食", "不能吃", "不能喝", "药物", "哮喘",
+                    "高血压", "糖尿病", "心脏病", "癫痫")
+        for m in memories or []:
+            if not isinstance(m, dict):
+                continue
+            text = str(m.get("text") or "").strip()
+            if not text:
+                continue
+            if not any(k in text for k in keywords):
+                continue
+            if any(k in profile for k in keywords if k in text):
+                continue
+            if text not in critical:
+                critical.append(text[:120])
+        if critical:
+            lines = "\n".join(f"- {text}" for text in critical[:3])
+            section = "## 重要约束\n" + lines
+            if "## 重要约束" in profile:
+                profile += "\n" + lines
+            elif "## 当前状态" in profile:
+                profile = profile.replace("## 当前状态", section + "\n\n## 当前状态", 1)
+            elif "## 偏好" in profile:
+                profile = profile.replace("## 偏好", section + "\n\n## 偏好", 1)
+            else:
+                profile += "\n\n" + section
+        if self._memory_person_first_third():
+            # 用户=他/她，角色/助手=你（与人格提示词里的「你」一致）；
+            # 「我」是上一版 AI 自称，更新时一并转成「你」。
+            profile = profile.replace("用户", "他/她").replace("助手", "你")
+            profile = profile.replace("AI", "你").replace("我", "你")
+        return profile
+
     async def _update_profile(self, scope_id, event=None, new_summaries=None,
                               max_items: int = 20, per_item_chars: int = 200) -> bool:
         """更新画像。返回 True=成功（或无需更新），False=本次失败（调用方据此退避）。
 
         per_item_chars：每条总结喂给 LLM 的截断长度。失败重试时调用方会调小它，
-        以降低单次请求体积与耗时——超时多因 prompt 太大 + Provider 忙，而不是内容问题。
+        以降低单次请求体积与耗时——超时多因 prompt 太大 + Provider 忙。
         """
         try:
             if new_summaries is None:
@@ -1012,6 +1305,7 @@ class EngineMixin:
                 return True
 
             summary_texts = [m["text"] for m in new_summaries]
+            summary_evidence = [int(m.get("evidence_count") or 1) for m in new_summaries]
             existing = await self._load_profile(scope_id)
             template = self._get_config(
                 "profile_prompt_template",
@@ -1024,11 +1318,28 @@ class EngineMixin:
                 "每行一条、以 '- ' 开头，每条不超过 40 字，总共不超过 25 条。\n"
                 "现有画像：{现有画像}\n\n记忆总结：\n{记忆列表}"
             )
+            if self._memory_person_first_third():
+                prompt_person = (
+                    "\n\n【人称要求（最高优先级，必须遵守）】\n"
+                    "- 用「他」或「她」指代用户（按已知性别选择；不知道时用「TA」或「对方」），"
+                    "用「你」指代角色/助手（也就是 AI/你自己），与人格提示词里的「你」保持一致。\n"
+                    "- 绝对不要用「你」指代用户：人格提示词里的「你」指的是角色/助手，"
+                    "再用「你」指用户会冲突；也不要用「我」指代角色/助手。\n"
+                    "- 不要用「用户」「助手」「AI」「角色」这类标签写句子；"
+                    "示例：他叫阿澈，在成都工作；她对花生过敏；你答应明天陪他去旧书店。\n"
+                    "- 即使【现有画像】是第三人称或“我/你”旧写法，也要整体转换后再输出。\n"
+                    "- 只改人称，不改事实、健康禁忌和日期，不新增内容。"
+                )
+                template = template + prompt_person
             # max_items 只影响喂给 LLM 的记忆条数（重建画像时用更大的窗口）
-            items_window = summary_texts[-max(1, int(max_items)):]
+            items_window = list(zip(summary_texts, summary_evidence))[-max(1, int(max_items)):]
             _cap = max(40, int(per_item_chars))
+            memory_lines = []
+            for s, ev in items_window:
+                mark = f"[稳定×{ev}] " if ev >= 2 else ""
+                memory_lines.append(f"- {mark}{s[:_cap]}")
             prompt = template.replace("{现有画像}", existing or "无").replace(
-                "{记忆列表}", "\n".join(f"- {s[:_cap]}" for s in items_window)
+                "{记忆列表}", "\n".join(memory_lines)
             )
             umo = scope_id
             if event:
@@ -1045,6 +1356,7 @@ class EngineMixin:
             )
             profile = resp.completion_text.strip().strip('"').strip("'")
             if profile:
+                profile = self._normalize_profile_output(profile, new_summaries)
                 # 注意：这里**不截断**。profile_max_chars 只用于"注入时"限长，
                 # 若在保存时就截断，画像会被永久性破坏（管理页看到的也是残缺内容）。
                 await self._save_profile(scope_id, profile)
@@ -1061,7 +1373,9 @@ class EngineMixin:
                 return True
             return False
         except asyncio.TimeoutError:
-            logger.warning("[长期记忆] 画像更新超时（prompt {:.1f}k 字符）".format(len(prompt) / 1000.0))
+            logger.warning(
+                "[长期记忆] 画像更新超时（prompt {:.1f}k 字符）".format(len(prompt) / 1000.0)
+            )
             return False
         except Exception as e:
             logger.warning(f"[长期记忆] 画像更新失败: {e}")
@@ -1081,7 +1395,13 @@ class EngineMixin:
         if len(profile) > max_chars:
             profile = profile[:max_chars-3] + "..."
         pos = self._get_config("profile_inject_position", "extra_user_content")
-        ctx = f"以下是该用户的画像信息：\n{profile}"
+        if self._memory_person_first_third():
+            ctx = (
+                "以下是关于他/她（用户）的画像信息；其中「你」指角色/助手，"
+                "「他/她」指用户，不要用「你」指代用户：\n" + profile
+            )
+        else:
+            ctx = f"以下是该用户的画像信息：\n{profile}"
         preview = profile[:80] + ("..." if len(profile) > 80 else "")
 
         log_data = {
@@ -1101,7 +1421,8 @@ class EngineMixin:
             )
         else:
             # 官方推荐：extra_user_content_parts + mark_as_temp（本轮有效、不持久化到会话历史）
-            ok = self._inject_extra_content(req, "[系统注入的用户画像]\n" + ctx)
+            profile_tag = "[系统注入的画像信息]\n" if self._memory_person_first_third() else "[系统注入的用户画像]\n"
+            ok = self._inject_extra_content(req, profile_tag + ctx)
             if not ok:
                 logger.debug("[长期记忆] extra_user_content 不可用，画像已降级为 system_prompt 注入")
             logger.info(

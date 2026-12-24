@@ -9,12 +9,20 @@ from astrbot.api import logger, AstrBotConfig
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.provider import ProviderRequest, LLMResponse
 from astrbot.api.star import Context, Star, register
+from astrbot.core.star.filter.command import GreedyStr
 
-from .core import CoreMixin, _looks_like_error, _RETRIEVE_TIMEOUT
+from .core import CoreMixin, _looks_like_error, _RETRIEVE_TIMEOUT, _RAW_MEMORY_SINGLE_CHARS
 from .engine import EngineMixin
 from .web import WebMixin
 from .affection import AffectionMixin
 from .chroma_db import ChromaDBMixin
+from .timeutil import (
+    is_flashback,
+    normalize_narrative_date,
+    resolve_narrative_date,
+    resolve_narrative_datetime,
+    resolve_narrative_time,
+)
 
 
 def _parse_plugin_meta(text: str) -> dict:
@@ -73,13 +81,17 @@ if _PLUGIN_META.get("_error"):
 class LongTermMemory(CoreMixin, EngineMixin, WebMixin, AffectionMixin, ChromaDBMixin, Star):
     """长期记忆插件主类。"""
 
+    # 跨插件集成契约（v1）。role_state 只通过这些公开方法读取/同步，不读私有字段。
+    # 契约文档：docs/跨插件集成契约.md
+    INTEGRATION_API_VERSION = 1
+
     # 本插件注册的全部命令（on_llm_request 中仅对本插件命令跳过记忆注入，
     # 其他 / 开头消息（第三方命令/普通聊天）继续正常流程）
     _LTM_COMMANDS = {
         "/new", "/del",
         "/ltm_view", "/ltm_delete", "/ltm_buffer", "/ltm_stats",
         "/ltm_summary", "/ltm_clear", "/ltm_profile", "/ltm_profile_update",
-        "/ltm_profile_clear", "/ltm_affection",
+        "/ltm_profile_clear", "/ltm_affection", "/ltm_why",
         "/ltm_persona_pending", "/ltm_persona_confirm", "/ltm_persona_reject",
     }
 
@@ -111,6 +123,8 @@ class LongTermMemory(CoreMixin, EngineMixin, WebMixin, AffectionMixin, ChromaDBM
                 ("增益系数", self._get_config("affection_ema_alpha", 0.4)),
                 ("难度除数", self._get_config("affection_difficulty_divisor", 200.0)),
                 ("评估冷却", f'{self._get_config("affection_eval_cooldown_seconds", 180)}s'),
+                ("类脑记忆", self._get_config("brain_enabled", True)),
+                ("遗忘模型", self._get_config("brain_forgetting_model", "fsrs")),
             ]
             logger.info(
                 "[长期记忆] 生效参数：" + "  ".join(f"{k}={v}" for k, v in items)
@@ -244,6 +258,7 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
         ("affection_difficulty_divisor", 120.0, 200.0),
         ("affection_eval_cooldown_seconds", 300, 180),
         ("profile_max_chars", 500, 1200),
+        ("llm_timeout_seconds", 60, 120),
     ]
     # 提示词类：只有内容里仍带"旧版特征串"时才替换（用户改写过就不会命中）
     _STALE_PROMPT_MARKERS = [
@@ -274,17 +289,26 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
         self._KV_PROFILE_ANCHOR_PREFIX = "ltm_profile_anchor_"
         self._KV_AFFECTION_PREFIX = "ltm_affection_"
         self._KV_AFFECTION_DAILY_PREFIX = "ltm_affection_daily_"
+        self._KV_HORMONE_PREFIX = "ltm_hormones_"
+        self._KV_SLEEP_LAST_PREFIX = "ltm_sleep_last_"
+        self._KV_SLEEP_REPORT_PREFIX = "ltm_sleep_report_"
+        self._KV_SUMMARY_EPOCH_PREFIX = "ltm_summary_epoch_"
         # 命名空间迁移时要逐个带走的"按作用域"键前缀
         self._KV_MIGRATE_PREFIXES = (
             self._KV_MEMORIES_PREFIX, self._KV_BUFFER_PREFIX,
             self._KV_LAST_SUMMARY_PREFIX, self._KV_CONFIRM_PREFIX,
             self._KV_PROFILE_PREFIX, self._KV_PROFILE_LAST_UPDATE_PREFIX,
             self._KV_PROFILE_ANCHOR_PREFIX, self._KV_AFFECTION_PREFIX,
-            self._KV_AFFECTION_DAILY_PREFIX, "ltm_memories_backup_",
+            self._KV_AFFECTION_DAILY_PREFIX, self._KV_HORMONE_PREFIX,
+            self._KV_SLEEP_LAST_PREFIX, self._KV_SLEEP_REPORT_PREFIX,
+            self._KV_SUMMARY_EPOCH_PREFIX,
+            "ltm_memories_backup_",
         )
         self._KV_PENDING_PERSONA = "ltm_pending_persona_"
         # 记忆重整前的备份（用于回滚）
         self._KV_MEMORIES_BACKUP_PREFIX = "ltm_memories_backup_"
+        # 备份的轻量元数据（/memories 只读这个，避免每次解码 2~3MB 备份）
+        self._KV_MEMORIES_BACKUP_META_PREFIX = "ltm_memories_backup_meta_"
         # 记忆重整失败批次的原文（供「重试失败批次」精确续跑）
         self._KV_REORG_PENDING_PREFIX = "ltm_reorg_pending_"
 
@@ -292,6 +316,9 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
         self._memory_cache = {}
         self._buffer_cache = {}
         self._profile_cache = {}
+        self._hormone_cache = {}
+        self._sleep_task = None
+        self._summary_tasks = set()
 
         self._buffer_locks = {}
         self._memory_locks = {}
@@ -304,6 +331,8 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
 
         self._embed_retry_semaphore = asyncio.Semaphore(5)
         self._retrieval_cache = {}
+        # 类脑运行时状态（工作记忆 / 召回路径 / 提取强化回写），由 core.py 懒初始化
+        self._brain_runtime = None
         # 最近一次嵌入失败原因（管理页「嵌入诊断」展示用）
         self._embed_last_error = ""
         # 批量补嵌任务状态（由 web.py 的 _job() 懒初始化，这里显式声明便于查阅）
@@ -324,7 +353,17 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
         # 若当前已有运行中的事件循环（插件热重载场景），则直接调度健康检查；
         # 否则交给 on_astrbot_loaded 处理。
         self._schedule_startup_health_check()
+        self._schedule_sleep_loop()
         self._init_chromadb()
+
+    def _schedule_sleep_loop(self):
+        """热重载/已运行时立即挂上睡眠任务；无事件循环则交给 on_astrbot_loaded。"""
+        try:
+            loop = asyncio.get_running_loop()
+            if self._sleep_task is None or self._sleep_task.done():
+                self._sleep_task = loop.create_task(self._sleep_loop())
+        except RuntimeError:
+            pass
 
     def _schedule_startup_health_check(self):
         """安全调度启动健康检查任务。
@@ -405,6 +444,9 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
             logger.warning(f"[长期记忆] 旧命名空间迁移失败（不影响运行）: {_e}")
         # 异步调度健康检查（避免阻塞 Provider 初始化）
         asyncio.create_task(self._startup_health_check())
+        # 睡眠式记忆巩固（默认关闭；开启后按 scope 间隔在后台整理，不发消息）
+        if self._sleep_task is None or self._sleep_task.done():
+            self._sleep_task = asyncio.create_task(self._sleep_loop())
         logger.info(
             f"[长期记忆] 插件 v{_VERSION} 已就绪（管理页：Dashboard → 插件 → 长期记忆）"
             f"｜KV 命名空间：{getattr(self, 'plugin_id', '?')}"
@@ -574,16 +616,44 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
 
             # 旁路注入（始终执行，开销可忽略：纯 KV 读取 + 字符串拼接）
             # 顺便统计本轮注入体积：mark_as_temp 的内容不落历史，但每次请求仍要付这部分 token
-            _inj = {"profile": 0, "affection": 0, "memory": 0}
+            _inj = {"profile": 0, "affection": 0, "working": 0, "memory": 0}
             _c0 = self._request_injected_chars(req)
             await self._inject_profile(event, req, scope_id)
             _c1 = self._request_injected_chars(req)
             await self._inject_affection(event, req, scope_id)
             _c2 = self._request_injected_chars(req)
+            await self._inject_working_set(event, req, scope_id)
+            _c3 = self._request_injected_chars(req)
             _inj["profile"] = max(0, _c1 - _c0)
             _inj["affection"] = max(0, _c2 - _c1)
+            _inj["working"] = max(0, _c3 - _c2)
+
+            # ---- 原始记忆：人工注入的当前剧情事件 ----
+            # 不受上下文窗口 75% 门槛限制；上下文很短/新会话也必须注入。
+            raw_memories = []
+            try:
+                raw_memories = await self._load_pinned_raw_memories(scope_id)
+            except Exception:
+                raw_memories = []
+            if raw_memories:
+                raw_ctx = self._build_raw_memory_context(raw_memories)
+                raw_pos = self._get_config("memory_inject_position", "extra_user_content")
+                if raw_pos == "system_prompt":
+                    req.system_prompt += "\n\n" + raw_ctx
+                else:
+                    ok = self._inject_extra_content(
+                        req, "[系统注入的原始记忆上下文]\n" + raw_ctx)
+                    if not ok:
+                        req.system_prompt += "\n\n" + raw_ctx
+                _inj["memory"] += len(raw_ctx)
+                logger.info(
+                    f"[长期记忆] 注入原始记忆 {len(raw_memories)} 条 "
+                    f"({len(raw_ctx)} 字符, scope={scope_id})"
+                )
 
             if skip_retrieval:
+                if raw_memories:
+                    logger.info("[长期记忆] 上下文窗口未达门槛，但原始记忆已强制注入")
                 self._log_injection_cost(scope_id, _inj, skip_retrieval=True)
                 return
 
@@ -603,6 +673,8 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
                 return
 
             ctx = self._build_memory_context(memories)
+            # 类脑提取强化：被召回 = 一次成功提取 → 刷新访问时间/稳定性（"越用越牢"）
+            self._touch_access(scope_id, memories)
             pos = self._get_config("memory_inject_position", "extra_user_content")
             previews = [f"{i+1}. {m['text'][:30]}..." for i, m in enumerate(memories)]
             logger.info(f"[长期记忆] 召回 {len(memories)} 条记忆，注入位置={pos}，预览: {'; '.join(previews)}")
@@ -615,7 +687,7 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
                 ok = self._inject_extra_content(req, "[系统注入的历史记忆上下文]\n" + ctx)
                 if not ok:
                     logger.debug("[长期记忆] extra_user_content 不可用，记忆已降级为 system_prompt 注入")
-            _inj["memory"] = len(ctx)
+            _inj["memory"] += len(ctx)
             self._log_injection_cost(scope_id, _inj)
         except Exception as e:
             logger.warning(f"注入记忆出错: {traceback.format_exc()}")
@@ -646,7 +718,7 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
         logger.info(
             f"[长期记忆] 📊 本轮注入 {total} 字符"
             f"（画像 {inj.get('profile', 0)} / 好感度 {inj.get('affection', 0)}"
-            f" / 记忆 {inj.get('memory', 0)}）≈{int(total * 0.7)} tokens"
+            f" / 工作集 {inj.get('working', 0)} / 记忆 {inj.get('memory', 0)}）≈{int(total * 0.7)} tokens"
             + (" | 对话较短，跳过记忆检索" if skip_retrieval else "")
         )
 
@@ -694,7 +766,7 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
             if is_duplicate:
                 logger.debug(f"[长期记忆] 跳过重复消息的定时任务触发")
 
-            asyncio.create_task(self._check_and_trigger_summary(scope_id, event))
+            self._spawn_summary_task(self._check_and_trigger_summary(scope_id, event))
             if profile_enabled:
                 asyncio.create_task(self._check_and_trigger_profile_update(scope_id, event))
             if affection_enabled:
@@ -707,11 +779,23 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
         except Exception as e:
             logger.warning(f"缓冲对话出错: {traceback.format_exc()}")
 
+    def _spawn_summary_task(self, coro):
+        """跟踪总结任务，插件重载/禁用时可取消，避免旧任务继续写回。"""
+        task = asyncio.create_task(coro)
+        tasks = getattr(self, "_summary_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._summary_tasks = tasks
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        return task
+
     async def _clear_scope_for_command(self, event, cmd_name: str):
         """响应 /new /del：清除记忆、画像、好感度、缓冲区并重置时间戳。"""
         try:
             sid = await self._get_scope_id(event)
             # 清空前自动快照：/new /del 是聊天里的命令，误触发代价很高
+            await self._bump_scope_epoch(sid)
             backup_n = await self._backup_memories_snapshot(sid, f"命令 {cmd_name}")
             async with self._get_buffer_lock(sid):
                 await self._save_buffer_internal(sid, [])
@@ -725,6 +809,7 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
             await self.delete_kv_data(self._KV_AFFECTION_DAILY_PREFIX + sid)
             await self.delete_kv_data(self._KV_CONFIRM_PREFIX + sid)
             await self.delete_kv_data(self._KV_PENDING_PERSONA + sid)
+            await self._clear_story_state(sid)
             await self._save_last_summary_time(sid, 0.0)
             await self._save_profile_last_update(sid, 0.0)
             await self._save_profile_anchor(sid, 0.0)
@@ -734,6 +819,13 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
             rc = getattr(self, "_retrieval_cache", None)
             if rc:
                 rc.clear()
+            # 类脑运行时里按 scope 的状态（工作记忆 / 召回路径 / 待回写标记）
+            rt = getattr(self, "_brain_runtime", None)
+            if isinstance(rt, dict):
+                for key in ("wm", "trace", "access_flush_at"):
+                    rt.get(key, {}).pop(sid, None)
+                rt.get("access_dirty", set()).discard(sid)
+                rt.get("access_flushing", set()).discard(sid)
             # 清理按 scope 持有的锁，防止长期运行内存增长
             for pool in (self._buffer_locks, self._memory_locks,
                          self._profile_locks, getattr(self, "_affection_locks", {})):
@@ -764,6 +856,29 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
         if len(buf) > 20:
             lines.append(f"... 及更早 {len(buf) - 20} 条消息")
         yield event.plain_result("\n".join(lines))
+
+    @filter.command("ltm_why")
+    async def ltm_why(self, event):
+        """查看上次召回的记忆是"怎么想起来的"（向量相似 / 工作记忆 / 联想路径）"""
+        try:
+            sid = await self._get_scope_id(event)
+            trace = (self._brain_rt().get("trace") or {}).get(sid) or []
+            if not trace:
+                yield event.plain_result(
+                    "还没有召回记录。可能原因：本轮对话较短跳过了检索，或记忆库为空。")
+                return
+            lines = ["上次检索的召回路径（类脑追踪）："]
+            for i, item in enumerate(trace, 1):
+                lines.append(
+                    f"{i}. {item.get('text', '')[:40]}"
+                    f"\n   ↳ 经由：{item.get('via', '')}"
+                    f"（显著度 {item.get('salience', 0):.2f} · 稳定度 {item.get('stability', 0):.1f} 天）"
+                )
+            lines.append("提示：稳定度越高 = 被反复想起过，衰减越慢。")
+            yield event.plain_result("\n".join(lines))
+        except Exception as e:
+            logger.warning(f"[长期记忆] 查看召回路径失败: {e}")
+            yield event.plain_result(f"查看召回路径失败: {e}")
 
     @filter.command("ltm_view")
     async def ltm_view(self, event):
@@ -825,6 +940,7 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
             key = self._KV_CONFIRM_PREFIX + sid
             confirmed = await self.get_kv_data(key, False)
             if confirmed:
+                await self._bump_scope_epoch(sid)
                 async with self._get_buffer_lock(sid):
                     await self._save_buffer_internal(sid, [])
                 async with self._get_memory_lock(sid):
@@ -844,6 +960,10 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
                     rc.clear()
                 await self.delete_kv_data(self._KV_AFFECTION_PREFIX + sid)
                 await self.delete_kv_data(self._KV_AFFECTION_DAILY_PREFIX + sid)
+                await self._clear_story_state(sid)
+                pc = getattr(self, "_page_api_cache", None)
+                if isinstance(pc, dict):
+                    pc.clear()
                 if self._get_config("chromadb_enabled", False):
                     await self._chroma_delete_scope(sid)
                 await self._unregister_scope(sid)
@@ -873,6 +993,17 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
             ef = sum(1 for m in mems if m.get("_embed_failed"))
             bu = sum(1 for i in buf if i["role"]=="user")
             last_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(last)) if last>0 else "从未"
+            try:
+                h = await self._load_hormones(sid)
+                hormone_line = f"压力: {h.get('stress', 0):.2f} | 亲近: {h.get('bond', 0):.2f}"
+            except Exception:
+                hormone_line = "压力: - | 亲近: -"
+            try:
+                sr = await self._load_sleep_report(sid)
+                sleep_line = (f"睡眠整理: 合并 {sr.get('merged', 0)} / 归档 {sr.get('archived', 0)}"
+                              if sr.get("at") else "睡眠整理: 尚未运行")
+            except Exception:
+                sleep_line = "睡眠整理: -"
             lines = [
                 "【记忆统计】",
                 f"总结记忆数: {sc}",
@@ -881,6 +1012,8 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
                 f"总记忆数: {len(mems)} / {self._get_config('memory_limit', 500)}",
                 f"缓冲区: {bu} 轮 ({len(buf)} 条)",
                 f"上次总结: {last_str}",
+                f"{hormone_line}",
+                f"{sleep_line}",
                 f"Embedding: {'已就绪' if self._get_embedding_provider() else '未配置'}",
                 "管理页: AstrBot Dashboard → 插件 → 长期记忆",
             ]
@@ -894,16 +1027,160 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
         """手动触发对话总结"""
         try:
             sid = await self._get_scope_id(event)
+            if sid in getattr(self, "_summarizing_scopes", set()):
+                yield event.plain_result("已有总结任务正在进行中，请稍候再试。")
+                return
             buf = await self._load_buffer(sid)
             if not buf:
                 yield event.plain_result("当前缓冲区没有待总结的对话。")
                 return
-            await event.send(f"正在总结 {sum(1 for i in buf if i['role']=='user')} 轮对话...")
+            yield event.plain_result(f"正在总结 {sum(1 for i in buf if i['role']=='user')} 轮对话...")
             success = await self._summarize_buffer(sid, event)
-            yield event.plain_result("对话总结完成！记忆已存储。" if success else "总结失败，请检查 LLM/Embedding 配置。")
+            yield event.plain_result("对话总结完成！记忆已存储。" if success else "总结失败：LLM/Embedding 调用异常，请查看日志。")
         except Exception as e:
             logger.error(f"手动总结出错: {e}")
             yield event.plain_result(f"手动总结时出错: {e}")
+
+    @filter.command("ltm_time")
+    async def ltm_time(self, event, action: str = "", value: GreedyStr = ""):
+        """查看/切换/设置当前会话的故事时间。"""
+        sid = await self._get_scope_id(event)
+        state = await self._load_story_state(sid)
+        action = str(action or "").strip().lower()
+        value = str(value or "").strip()
+        full = ""
+        try:
+            m = re.match(r"^[/!]?ltm_time\b\s*(.*)$",
+                         str(getattr(event, "message_str", "") or "").strip(),
+                         re.IGNORECASE | re.DOTALL)
+            if m:
+                full = m.group(1).strip()
+        except Exception:
+            full = ""
+        if full:
+            parts = full.split(None, 1)
+            action = parts[0].lower()
+            value = parts[1].strip() if len(parts) > 1 else ""
+
+        async def _latest_date():
+            try:
+                mems = await self._load_memories(sid)
+                dated = [
+                    (float(m.get("timestamp") or 0), str(m.get("narrative_date") or ""))
+                    for m in mems
+                    if m.get("narrative_date") and m.get("narrative_mode") != "flashback"
+                ]
+                return max(dated)[1] if dated else ""
+            except Exception:
+                return ""
+
+        if action in ("show", "status", ""):
+            date = state.get("date") or await _latest_date()
+            mode = state.get("mode") or "auto"
+            try:
+                umo = event.unified_msg_origin
+            except Exception:
+                umo = ""
+            realtime = self._astrbot_datetime_enabled(umo)
+            effective = self._effective_story_mode(state, umo)
+            lines = [
+                f"AstrBot 真实时间感知：{'开启' if realtime else '关闭'}",
+                f"故事时间模式：{mode}（实际生效：{effective}）",
+                f"当前故事日期：{date or '未设置'}",
+            ]
+            if state.get("time"):
+                lines.append(f"当前故事时刻：{state['time']}")
+            lines.append("用法：/ltm_time set 2026-12-25 [20:30] / real / story / auto / reset")
+            yield event.plain_result("\n".join(lines))
+            return
+
+        if action in ("real", "story", "auto"):
+            state["mode"] = action
+            await self._save_story_state(sid, state)
+            yield event.plain_result(f"故事时间模式已切换为：{action}")
+            return
+
+        if action in ("reset", "clear"):
+            await self._save_story_state(sid, {
+                "mode": "auto", "date": "", "time": "",
+                "reset_at": time.time(), "updated": time.time(),
+            })
+            yield event.plain_result("已重置故事时间；旧故事日期不再作为锚点，新故事从当前对话重新开始。")
+            return
+
+        if action != "set":
+            yield event.plain_result("未知操作。用法：/ltm_time [show|set 日期 [时间]|real|story|auto|reset]")
+            return
+
+        if not value:
+            yield event.plain_result("请提供日期，例如：/ltm_time set 2026-12-25 20:30")
+            return
+        anchor = state.get("date") or await _latest_date()
+        text = value
+        # 支持“明天”“三天后”等相对写法
+        date_part = resolve_narrative_date(text, time.time(), anchor)
+        if not date_part:
+            candidate = text.split()[0]
+            date_part = normalize_narrative_date(candidate)
+        if not date_part:
+            yield event.plain_result("日期无法识别，请用 2026-12-25 这种格式。")
+            return
+        state["mode"] = "story"
+        state["date"] = date_part
+        state["time"] = resolve_narrative_time(text)
+        state["updated"] = time.time()
+        state["reset_at"] = 0
+        await self._save_story_state(sid, state)
+        yield event.plain_result(
+            f"故事时间已设置为：{date_part}"
+            + (f" {state['time']}" if state.get("time") else "")
+        )
+
+    @filter.command("ltm_time_reanchor")
+    async def ltm_time_reanchor(self, event, args: GreedyStr = ""):
+        """按故事时间顺序重算旧记忆的 narrative_date。"""
+        sid = await self._get_scope_id(event)
+        state = await self._load_story_state(sid)
+        anchor = normalize_narrative_date(str(args or "").strip()) or state.get("date", "")
+        if not anchor:
+            mems = await self._load_memories(sid)
+            dated = [
+                (float(m.get("timestamp") or 0), str(m.get("narrative_date") or ""))
+                for m in mems
+                if m.get("narrative_date") and m.get("narrative_mode") != "flashback"
+            ]
+            anchor = max(dated)[1] if dated else ""
+        if not anchor:
+            yield event.plain_result("没有可用的故事时间锚点，请先 /ltm_time set 2026-12-25。")
+            return
+        async with self._get_memory_lock(sid):
+            mems = await self._load_memories_internal(sid)
+            mems.sort(key=lambda m: float(m.get("timestamp") or 0))
+            changed = 0
+            for m in mems:
+                nt = str(m.get("narrative_time") or "").strip()
+                if not nt:
+                    continue
+                date_part, tod = resolve_narrative_datetime(nt, m.get("timestamp"), anchor)
+                if not date_part:
+                    continue
+                if m.get("narrative_date") != date_part:
+                    changed += 1
+                m["narrative_date"] = date_part
+                m["narrative_at"] = f"{date_part}T{tod}" if tod else date_part
+                if not m.get("narrative_mode") and is_flashback(nt):
+                    m["narrative_mode"] = "flashback"
+                if m.get("narrative_mode") != "flashback":
+                    anchor = date_part
+            await self._save_memories_internal(sid, mems)
+        await self._save_story_state(sid, {
+            "mode": state.get("mode") or "auto",
+            "date": anchor,
+            "time": "",
+            "updated": time.time(),
+        })
+        self._page_api_cache = {}
+        yield event.plain_result(f"重算完成，更新 {changed} 条记忆，当前故事锚点：{anchor}")
 
     @filter.command("ltm_profile")
     async def ltm_profile(self, event):
@@ -921,7 +1198,7 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
         mems = await self._load_memories(sid)
         if not any(m.get("type")=="summary" and m.get("text") for m in mems):
             yield event.plain_result("没有足够的记忆数据来生成画像。"); return
-        await event.send("正在更新用户画像...")
+        yield event.plain_result("正在更新用户画像...")
         await self._update_profile(sid, event)
         p = await self._load_profile(sid)
         yield event.plain_result(f"用户画像已更新：\n{p}" if p and p.strip() else "画像更新失败。")
@@ -1057,19 +1334,127 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
         lines.append("\n发送 /ltm_persona_confirm 确认应用，/ltm_persona_reject 拒绝")
         yield event.plain_result("\n".join(lines))
 
+    async def _build_working_set_text(self, scope_id: str) -> str:
+        """L1 工作集：最近几轮原始对话的短摘要，直接注入，不写入长期记忆。
+
+        这里刻意只取 buffer 的最后几条（通常是尚未总结的对话），并截断单条长度；
+        它不是长期事实，也不参与向量检索，只负责“接住当前话题”。
+        """
+        if not self._brain_on() or not self._get_config("brain_wm_enabled", True):
+            return ""
+        try:
+            buf = await self._load_buffer(scope_id)
+        except Exception:
+            return ""
+        if not buf:
+            return ""
+        lines = []
+        for item in buf[-6:]:
+            if not isinstance(item, dict):
+                continue
+            role = item.get("role", "user")
+            content = str(item.get("content") or "").strip()
+            if not content or content.startswith("/") or _looks_like_error(content):
+                continue
+            if role not in ("user", "assistant"):
+                continue
+            label = "用户" if role == "user" else "助手"
+            if len(content) > 120:
+                content = content[:117] + "…"
+            lines.append(f"{label}：{content}")
+        if not lines:
+            return ""
+        return ("[系统注入的当前工作集｜短期上下文，仅用于承接当前话题，不是长期事实]\n"
+                + "\n".join(lines))
+
+    async def _inject_working_set(self, event, req, scope_id: str) -> bool:
+        text = await self._build_working_set_text(scope_id)
+        if not text:
+            return False
+        ok = self._inject_extra_content(req, text)
+        if not ok:
+            req.system_prompt += "\n\n" + text
+        logger.info(f"[长期记忆] 注入 L1 工作集 {len(text)} 字符 (scope={scope_id})")
+        return True
+
+    def _build_raw_memory_context(self, memories: list) -> str:
+        """构建人工注入的「原始记忆」上下文。
+
+        原始记忆代表角色当前剧情线里已经发生的事件，不依赖当前对话长度、
+        相似度阈值或向量检索窗口；只要用户进入该作用域就应作为已知背景。
+        """
+        try:
+            max_total = int(self._get_config("max_memory_context_length", 2000))
+        except (TypeError, ValueError):
+            max_total = 2000
+        max_total = max(400, max_total)
+        lines = [
+            "以下是该角色当前剧情线已经发生的原始事件记忆。"
+            "这些内容不是用户本轮刚刚说的，但应作为已知的剧情背景；"
+            "自然衔接即可，不要声称用户刚刚重新告诉你，也不要逐条复述。"
+        ]
+        total = len(lines[0])
+        for i, m in enumerate(memories, 1):
+            text = str(m.get("text") or "").strip()
+            if not text:
+                continue
+            label = str(m.get("narrative_time") or "").strip()
+            nd = str(m.get("narrative_date") or "").strip()
+            prefix = ""
+            if nd:
+                prefix = f"[{label + ' ' if label and label not in nd else ''}{nd}] "
+            elif label:
+                prefix = f"[{label}] "
+            body = prefix + text
+            if len(body) > _RAW_MEMORY_SINGLE_CHARS + len(prefix):
+                body = body[:_RAW_MEMORY_SINGLE_CHARS + len(prefix) - 1] + "…"
+            line = f"{i}. {body}"
+            if total + len(line) + 1 > max_total:
+                lines.append(f"（其余 {len(memories) - i + 1} 条原始记忆因长度限制省略）")
+                break
+            lines.append(line)
+            total += len(line) + 1
+        return "\n".join(lines)
+
     def _build_memory_context(self, memories: list) -> str:
         max_single = self._get_config("max_single_memory_chars", 200)
         max_total = self._get_config("max_memory_context_length", 2000)
-        lines = ["以下是关于该用户的历史记忆总结（按相关性排序）："]
+        if self._memory_person_first_third():
+            lines = [
+                "以下是他/她（用户）与你的历史记忆（按相关性排序）："
+                "其中「你」指角色/助手，「他/她」指用户；不要用「你」指代用户，"
+                "请保持这个称呼关系。"
+            ]
+        else:
+            lines = ["以下是关于该用户的历史记忆总结（按相关性排序）："]
 
-        # 叙事时间线：收集有叙事时间的记忆，按时间排序展示
-        narrative_times = [m.get("narrative_time", "") for m in memories if m.get("narrative_time")]
+        def _narrative_label(m):
+            nt = str(m.get("narrative_time") or "").strip()
+            nd = str(m.get("narrative_date") or "").strip()
+            na = str(m.get("narrative_at") or "").strip()
+            if not nd and nt:
+                # 兼容旧记忆：只有相对时间时，用记忆自身时间锚定
+                nd = resolve_narrative_date(nt, m.get("timestamp") or time.time())
+            if na and "T" in na:
+                nd = na.split("T", 1)[0]
+                nt = nt or na.split("T", 1)[1]
+            if nt and nd:
+                return f"{nt}→{nd}"
+            return nd or nt
+
+        # 叙事时间线：收集有叙事时间的记忆（相对时间会附带锚定后的绝对日期）
+        narrative_times = []
+        for m in memories:
+            label = _narrative_label(m)
+            if label:
+                narrative_times.append(label)
         if narrative_times:
             lines.append(f"[叙事时间线] {', '.join(narrative_times[:5])}")
 
         total = sum(len(l) for l in lines)
         for i, m in enumerate(memories, 1):
-            prefix = f"[{m['narrative_time']}] " if m.get("narrative_time") else ""
+            label = _narrative_label(m)
+            prefix = f"[{label}] " if label else ""
             text = (prefix + m["text"])[:max_single-3] + "..." if len(prefix + m["text"]) > max_single else prefix + m["text"]
             line = f"{i}. {text}"
             if total + len(line) + 1 > max_total:
@@ -1079,8 +1464,142 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
             total += len(line) + 1
         return "\n".join(lines)
 
+    async def _sleep_loop(self):
+        """后台睡眠整理：按 scope 的间隔检查，不发任何用户消息。"""
+        await asyncio.sleep(600)
+        while True:
+            try:
+                if bool(self._get_config("brain_sleep_enabled", False)):
+                    await self._sleep_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(f"[长期记忆] 睡眠整理后台任务异常（忽略）: {e}")
+            await asyncio.sleep(600)
+
+    async def _sleep_tick(self):
+        try:
+            interval = float(self._get_config("brain_sleep_interval_hours", 24))
+        except (TypeError, ValueError):
+            interval = 24.0
+        interval = max(1.0, interval) * 3600.0
+        now = time.time()
+        try:
+            scopes = await self._get_all_scopes()
+        except Exception:
+            return
+        for sid in scopes:
+            try:
+                last = await self.get_kv_data(self._KV_SLEEP_LAST_PREFIX + sid, 0.0)
+                if now - float(last or 0.0) < interval:
+                    continue
+                mems = await self._load_memories(sid)
+                active = [m for m in mems if isinstance(m, dict)
+                          and m.get("type") == "summary" and not m.get("archived")]
+                if len(active) < 2:
+                    continue
+                report = await self._sleep_consolidate(sid, auto=True)
+                if report.get("changed"):
+                    logger.info(
+                        f"[长期记忆] 睡眠整理 {sid}: "
+                        f"合并 {report.get('merged', 0)} / 归档 {report.get('archived', 0)}"
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.debug(f"[长期记忆] 睡眠整理跳过 {sid}: {e}")
+
+    # ========== 跨插件集成契约（v1） ==========
+
+    async def integration_resolve_scope(self, event) -> str:
+        """唯一的作用域算法入口，供 role_state 等兄弟插件复用。"""
+        return await self._get_scope_id(event)
+
+    async def integration_relationship_snapshot(self, scope_id: str) -> dict:
+        """返回好感度的只读快照；affection_enabled=False 时没有可用的联动分数。"""
+        enabled = bool(self._get_config("affection_enabled", False))
+        score = None
+        level = ""
+        level_cn = ""
+        tone_hint = ""
+        as_of = 0.0
+        if enabled:
+            data = await self._load_affection(scope_id)
+            try:
+                score = float(data.get("score", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                score = 0.0
+            try:
+                from .affection import compute_level
+                info = compute_level(
+                    score, self._get_config("affection_level_thresholds", None)
+                )
+                level = str(info.get("level") or "")
+                level_cn = str(info.get("level_cn") or "")
+                tone_hint = str(info.get("tone_hint") or "")
+            except Exception as e:
+                logger.debug(f"[长期记忆] 计算好感度快照等级失败: {e}")
+            try:
+                as_of = float(data.get("last_update") or 0.0)
+            except (TypeError, ValueError):
+                as_of = 0.0
+        return {
+            "contract_version": self.INTEGRATION_API_VERSION,
+            "scope_id": scope_id,
+            "enabled": enabled,
+            "score": score,
+            "level": level,
+            "level_cn": level_cn,
+            "tone_hint": tone_hint,
+            "as_of": as_of,
+        }
+
+    async def integration_story_clock_snapshot(self, scope_id: str) -> dict:
+        """返回当前 scope 的故事时钟只读快照。"""
+        state = await self._load_story_state(scope_id)
+        state["contract_version"] = self.INTEGRATION_API_VERSION
+        return state
+
+    async def integration_sync_story_clock(self, scope_id: str, date_s: str, time_s: str) -> bool:
+        """role_state 同步 App 的叙事时间。保持 reset_at，已一致则不写。"""
+        from datetime import datetime as _datetime
+        try:
+            _datetime.strptime(str(date_s), "%Y-%m-%d")
+            _datetime.strptime(str(time_s), "%H:%M")
+        except (TypeError, ValueError):
+            logger.debug(
+                f"[长期记忆] 拒绝非法叙事时间快照: {date_s!r} {time_s!r}"
+            )
+            return False
+        prev = await self._load_story_state(scope_id)
+        if (
+            prev.get("mode") == "story"
+            and prev.get("date") == date_s
+            and prev.get("time") == time_s
+        ):
+            return True
+        payload = {
+            "mode": "story",
+            "date": date_s,
+            "time": time_s,
+            "updated": time.time(),
+            "reset_at": float(prev.get("reset_at") or 0),
+        }
+        await self._save_story_state(scope_id, payload)
+        logger.debug(
+            f"[长期记忆] 已接收 role_state 叙事时钟快照：{scope_id} -> {date_s} {time_s}"
+        )
+        return True
+
     async def terminate(self):
         # AstrBot 官方生命周期钩子：插件被禁用/重载前调用，用于清理资源
+        if self._sleep_task is not None and not self._sleep_task.done():
+            self._sleep_task.cancel()
+        self._sleep_task = None
+        for task in list(getattr(self, "_summary_tasks", set())):
+            if not task.done():
+                task.cancel()
+        self._summary_tasks.clear()
         self._memory_cache.clear()
         self._buffer_cache.clear()
         self._profile_cache.clear()
@@ -1088,6 +1607,7 @@ document.getElementById('tokenInput').addEventListener('keydown', e => { if(e.ke
         rc = getattr(self, "_retrieval_cache", None)
         if rc:
             rc.clear()
+        self._brain_runtime = None
         ec = getattr(self, "_embed_cache", None)
         if ec:
             ec.clear()

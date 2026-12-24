@@ -13,6 +13,12 @@ _CHROMA_IMPORT_ERROR = ""
 _CHROMA_MISSING = False          # True 表示确实没有 chromadb 这个包
 _CHROMA_MODULE_PATH = ""
 
+
+def _chroma_safe_name(scope_id: str) -> str:
+    """Chroma 集合名：与创建/删除共用，避免长 scope 截断后删错集合。"""
+    safe = "ltm_" + "".join(c if c.isalnum() or c in "_-" else "_" for c in scope_id)
+    return safe[:63].rstrip("_-")
+
 try:
     import chromadb
     from chromadb.config import Settings as ChromaSettings
@@ -78,8 +84,7 @@ class ChromaDBMixin:
         if not getattr(self, "_chroma_client", None):
             return None
         # 集合名只允许字母数字下划线连字符，ChromaDB 限制 63 字符
-        safe_name = "ltm_" + "".join(c if c.isalnum() or c in "_-" else "_" for c in scope_id)
-        safe_name = safe_name[:63].rstrip("_-")
+        safe_name = _chroma_safe_name(scope_id)
         try:
             return self._chroma_client.get_or_create_collection(
                 name=safe_name,
@@ -214,8 +219,58 @@ class ChromaDBMixin:
         """删除整个 scope 的 ChromaDB 集合。"""
         if not getattr(self, "_chroma_client", None):
             return
-        safe_name = "ltm_" + "".join(c if c.isalnum() or c in "_-" else "_" for c in scope_id)
+        safe_name = _chroma_safe_name(scope_id)
         try:
             self._chroma_client.delete_collection(name=safe_name)
         except Exception:
             pass
+
+    async def _chroma_rebuild_scope(self, scope_id: str, memories: list = None) -> dict:
+        """用 KV 里的记忆完整重建一个 scope 的 Chroma 索引。
+
+        与「回填」不同：先删除整个集合，避免恢复旧备份后仍残留已不存在的记忆。
+        没有向量的记忆无法写入 Chroma，会返回 missing 计数，供页面提示补嵌。
+        """
+        if not self._get_config("chromadb_enabled", False):
+            return {"enabled": False, "indexed": 0, "missing": 0, "failed": 0}
+        if not getattr(self, "_chroma_client", None):
+            return {"enabled": True, "ok": False, "error": "ChromaDB 未初始化",
+                    "indexed": 0, "missing": 0, "failed": 0}
+        try:
+            mems = memories if isinstance(memories, list) else await self._load_memories(scope_id)
+        except Exception as e:
+            return {"enabled": True, "ok": False, "error": f"读取记忆失败: {e}",
+                    "indexed": 0, "missing": 0, "failed": 0}
+        await self._chroma_delete_scope(scope_id)
+        indexed = missing = failed = archived = 0
+        for m in mems:
+            if not isinstance(m, dict) or not m.get("id"):
+                continue
+            if m.get("archived"):
+                archived += 1
+                continue
+            emb = m.get("embedding")
+            if not emb:
+                missing += 1
+                continue
+            try:
+                ok = await self._chroma_upsert_memory(
+                    scope_id, m.get("id"), m.get("text", ""), emb,
+                    m.get("type", "summary"), m.get("importance", 3),
+                    m.get("tags", []) or [], m.get("timestamp", time.time()),
+                    m.get("narrative_time", ""),
+                )
+                if ok:
+                    indexed += 1
+                else:
+                    failed += 1
+            except Exception as e:
+                failed += 1
+                logger.warning(f"[ChromaDB] 重建索引失败 ({scope_id}, {str(m.get('id'))[:8]}): {e}")
+        logger.info(
+            f"[ChromaDB] 重建索引 {scope_id}: 写入 {indexed} / 缺向量 {missing} / "
+            f"失败 {failed} / 归档跳过 {archived}"
+        )
+        return {"enabled": True, "ok": failed == 0, "indexed": indexed,
+                "missing": missing, "failed": failed, "archived": archived,
+                "total": len(mems)}

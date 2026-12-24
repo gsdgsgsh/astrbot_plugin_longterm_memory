@@ -1,5 +1,7 @@
 """核心模块：工具函数、存储管理、向量检索。"""
 import asyncio
+import copy
+import difflib
 import hashlib
 import math
 import os
@@ -11,6 +13,10 @@ from typing import Optional
 import numpy as np
 
 from astrbot.api import logger
+
+from . import brain
+from . import consolidation
+from . import queryutil
 
 # 错误消息特征模式，用于过滤不应存入缓冲区的 AstrBot 内部错误
 _ERROR_PATTERNS = [
@@ -31,8 +37,32 @@ _ERROR_RE = re.compile("|".join(_ERROR_PATTERNS))
 # 检索结果短期缓存（近义查询命中，避免重复 embedding API 调用 / 排序）
 _RETRIEVE_CACHE_TTL = 60.0
 _RETRIEVE_CACHE_MAX = 128
+# 这些是身份/安全型硬事实，不能完全交给 LLM 的 1-5 打分。
+# LLM 偶尔会把生日/过敏打成 3；这里给一个确定性的重要度下限。
+_IMPORTANCE_FLOOR_5 = (
+    "生日", "出生", "姓名", "名字", "电话", "手机号", "手机",
+    "住址", "地址", "身份证", "过敏", "忌口", "高血压", "糖尿病",
+    "心脏病", "癫痫", "哮喘", "怀孕", "妈妈", "爸爸", "母亲", "父亲",
+    "伴侣", "女朋友", "男朋友", "妻子", "丈夫", "儿子", "女儿",
+)
+_IMPORTANCE_FLOOR_4 = (
+    "职业", "工作", "公司", "城市", "住在", "居住", "学校", "专业",
+    "目标", "计划", "宠物",
+)
+
+
+def _importance_floor_for_text(text: str) -> int:
+    s = str(text or "")
+    if any(k in s for k in _IMPORTANCE_FLOOR_5):
+        return 5
+    if any(k in s for k in _IMPORTANCE_FLOOR_4):
+        return 4
+    return 1
 # on_llm_request 中记忆检索的超时（秒）：超时则跳过本次注入，绝不阻塞对话
 _RETRIEVE_TIMEOUT = 2.0
+# 原始记忆（人工注入的剧情事件）注入预算；不受上下文窗口触发门槛限制
+_RAW_MEMORY_MAX_ITEMS = 30
+_RAW_MEMORY_SINGLE_CHARS = 500
 # Embedding 单次请求的最大文本条数（分片上限）
 _EMBED_CHUNK = 16
 
@@ -40,10 +70,10 @@ _EMBED_CHUNK = 16
 def _is_closed_client_error(exc: BaseException) -> bool:
     """判断是否为"HTTP 客户端已关闭"类错误。
 
-    AstrBot 保存配置/重载 Provider 时会重建 Provider 实例（旧的 httpx 客户端被 close）。
+    AstrBot 在保存配置/重载 Provider 时会重建 Provider 实例（旧的 httpx 客户端被 close）。
     本插件缓存了 Provider 实例，继续向旧实例发请求就会抛：
         RuntimeError: Cannot send a request, as the client has been closed.
-    这类错误重试同一个实例没用，必须丢弃缓存、重新获取 Provider。
+    这类错误重试同一个实例没用，必须重建并重新获取 Provider。
     """
     if not isinstance(exc, RuntimeError):
         return False
@@ -360,36 +390,53 @@ class CoreMixin:
     def _invalidate_embedding_provider(self):
         """丢弃缓存的 Embedding Provider 实例。
 
-        AstrBot 重建 Provider 后，缓存实例的 HTTP 客户端已被关闭，
-        继续复用会一直报 RuntimeError（client has been closed）且无法自愈。
+        必须提供这个入口：AstrBot 重建 Provider 后，缓存实例的 HTTP 客户端已被关闭，
+        继续复用会一直报 RuntimeError（client has been closed），且无法自愈。
         """
         self._embedding_provider = None
         self._embedding_provider_loaded = False
+        self._embedding_provider_loaded_at = 0.0
+        self._embedding_provider_config_id = ""
+
+    def _cache_embedding_provider(self, provider, config_id: str = ""):
+        self._embedding_provider = provider
+        self._embedding_provider_loaded = True
+        self._embedding_provider_loaded_at = time.time()
+        self._embedding_provider_config_id = str(config_id or "")
+        return provider
 
     def _get_embedding_provider(self):
+        # 缓存不是永久的：AstrBot 可能重建 Provider / 用户切换 embedding 模型。
+        # 300 秒后或 embedding_provider_id 变化时重新解析；换模型全量重嵌会主动 invalidate。
         if self._embedding_provider_loaded:
-            return self._embedding_provider
+            try:
+                loaded_at = float(getattr(self, "_embedding_provider_loaded_at", 0.0))
+            except (TypeError, ValueError):
+                loaded_at = 0.0
+            current_id = ""
+            try:
+                current_id = str(self._get_config("embedding_provider_id", "") or "")
+            except Exception:
+                pass
+            cached_id = str(getattr(self, "_embedding_provider_config_id", "") or "")
+            if (time.time() - loaded_at < 300 and cached_id == current_id):
+                return self._embedding_provider
+            self._invalidate_embedding_provider()
         try:
             emb_id = self._get_config("embedding_provider_id", "")
             if emb_id:
                 p = self._try_get_provider_by_id(emb_id)
                 if p and callable(getattr(p, "get_embeddings", None)):
-                    self._embedding_provider = p
-                    self._embedding_provider_loaded = True
-                    return p
+                    return self._cache_embedding_provider(p, emb_id)
             # 官方来源：Context.get_all_embedding_providers() / pm.embedding_provider_insts
             for p in self._iter_instances(("embedding_provider_insts",)):
                 if callable(getattr(p, "get_embeddings", None)):
-                    self._embedding_provider = p
-                    self._embedding_provider_loaded = True
-                    return p
+                    return self._cache_embedding_provider(p, emb_id)
             # 兜底：inst_map 扫描
             p = self._try_get_embedding_from_inst_map(emb_id)
             if p:
-                self._embedding_provider = p
-                self._embedding_provider_loaded = True
-                return p
-            # 注意：这里**不**标记 loaded——否则启动时 Provider 未就绪会把 None 永久缓存
+                return self._cache_embedding_provider(p, emb_id)
+            # 注意：这里**不**标记 loaded——否则启动时 Provider 尚未就绪会把 None 永久缓存
             return None
         except Exception as e:
             logger.warning(f"[长期记忆] 获取 Embedding Provider 出错: {e}")
@@ -485,6 +532,152 @@ class CoreMixin:
             self._profile_locks[scope_id] = asyncio.Lock()
         return self._profile_locks[scope_id]
 
+    # ========== 类脑运行时（工作记忆 / 回忆追踪 / schema 升级） ==========
+    _BRAIN_RT_MAX_SCOPES = 200  # 类脑运行时按 scope 保存的条目上限（防长期运行内存增长）
+
+    def _brain_rt(self) -> dict:
+        """懒初始化类脑运行时状态（不依赖 __init__，热重载后也能自愈）。"""
+        rt = getattr(self, "_brain_runtime", None)
+        if rt is None:
+            rt = {
+                "wm": {},               # scope -> [{id, act, ts}] 工作记忆槽位
+                "trace": {},            # scope -> 上次召回的"经由哪条边"说明
+                "access_dirty": set(),  # 有未落盘提取强化的 scope
+                "access_flush_at": {},
+                "access_flushing": set(),
+            }
+            self._brain_runtime = rt
+        return rt
+
+    def _brain_rt_trim(self, rt: dict) -> None:
+        """限制工作记忆/召回追踪/回写时间戳的 scope 条目数，防止长期运行内存增长。"""
+        try:
+            for key in ("wm", "trace", "access_flush_at"):
+                bucket = rt.get(key)
+                if not isinstance(bucket, dict) or len(bucket) <= self._BRAIN_RT_MAX_SCOPES:
+                    continue
+                for stale in list(bucket.keys())[:len(bucket) - self._BRAIN_RT_MAX_SCOPES]:
+                    bucket.pop(stale, None)
+        except Exception:
+            pass
+
+    def _brain_on(self) -> bool:
+        """类脑机制总开关（关闭后所有行为回到旧版）。"""
+        try:
+            return bool(self._get_config("brain_enabled", True))
+        except Exception:
+            return True
+
+    def _forgetting_model(self) -> str:
+        """遗忘模型：fsrs（类脑，默认）/ exp（旧版指数衰减）。"""
+        try:
+            model = str(self._get_config("brain_forgetting_model", "fsrs") or "fsrs").lower()
+        except Exception:
+            model = "fsrs"
+        return model if model in ("fsrs", "exp") else "fsrs"
+
+    def _brain_rerank_enabled(self) -> bool:
+        """是否需要类脑重排（工作记忆/联想任一生效）。"""
+        if not self._brain_on():
+            return False
+        try:
+            return bool(self._get_config("brain_spread_enabled", True)
+                        or self._get_config("brain_link_enabled", True)
+                        or self._get_config("brain_wm_enabled", True))
+        except Exception:
+            return False
+
+    def _upgrade_loaded_memories(self, memories: list) -> list:
+        """把旧格式记忆就地升级到类脑 schema v2（只补字段默认值，不额外写盘）。"""
+        try:
+            n = brain.upgrade_memories(memories)
+            if n:
+                logger.debug(f"[长期记忆] 已升级 {n} 条旧记忆到类脑 schema v2（下次写入时落盘）")
+        except Exception as e:
+            logger.debug(f"[长期记忆] 记忆 schema 升级失败（忽略）: {e}")
+        # 身份/健康类硬事实设重要度下限；旧数据也会即时在页面上体现。
+        if self._get_config("memory_importance_enabled", True):
+            for m in memories:
+                if not isinstance(m, dict) or m.get("type") != "summary":
+                    continue
+                try:
+                    cur = max(1, min(5, int(m.get("importance", 3))))
+                except (TypeError, ValueError):
+                    cur = 3
+                floor = _importance_floor_for_text(m.get("text", ""))
+                if floor > cur:
+                    m["importance"] = floor
+        # 旧数据只有 narrative_date 时补 narrative_at；不改变原日期
+        for m in memories:
+            if not isinstance(m, dict):
+                continue
+            nd = str(m.get("narrative_date") or "").strip()
+            if nd and not str(m.get("narrative_at") or "").strip():
+                m["narrative_at"] = nd
+        return memories
+
+    # ========== 故事时间状态 ==========
+    def _astrbot_datetime_enabled(self, umo: str = "") -> bool:
+        """读取 AstrBot 的「现实世界时间感知」开关（provider_settings.datetime_system_prompt）。"""
+        try:
+            cfg = self.context.get_config(umo or None)
+            ps = cfg.get("provider_settings", {}) if hasattr(cfg, "get") else {}
+            if not isinstance(ps, dict):
+                return True
+            return bool(ps.get("datetime_system_prompt", True))
+        except Exception:
+            return True
+
+    def _effective_story_mode(self, state: dict, umo: str = "") -> str:
+        """auto 模式下跟随 AstrBot 的真实时间开关；显式 real/story 不被覆盖。"""
+        mode = str((state or {}).get("mode") or "auto").lower()
+        if mode == "auto" and self._astrbot_datetime_enabled(umo):
+            return "real"
+        return mode
+
+    def _story_key(self, scope_id: str) -> str:
+        return "ltm_story_clock_" + str(scope_id or "")
+
+    async def _load_story_state(self, scope_id: str) -> dict:
+        try:
+            raw = await self.get_kv_data(self._story_key(scope_id), {})
+        except Exception:
+            raw = {}
+        if not isinstance(raw, dict):
+            raw = {}
+        mode = str(raw.get("mode") or "auto").lower()
+        if mode not in ("auto", "real", "story"):
+            mode = "auto"
+        date = str(raw.get("date") or "").strip()
+        try:
+            from .timeutil import normalize_narrative_date
+            date = normalize_narrative_date(date)
+        except Exception:
+            date = ""
+        return {
+            "mode": mode,
+            "date": date,
+            "time": str(raw.get("time") or "").strip(),
+            "updated": float(raw.get("updated") or 0),
+            "reset_at": float(raw.get("reset_at") or 0),
+        }
+
+    async def _save_story_state(self, scope_id: str, state: dict) -> None:
+        payload = {
+            "mode": str((state or {}).get("mode") or "auto"),
+            "date": str((state or {}).get("date") or ""),
+            "time": str((state or {}).get("time") or ""),
+            "updated": float((state or {}).get("updated") or time.time()),
+            "reset_at": float((state or {}).get("reset_at") or 0),
+        }
+        await self.put_kv_data(self._story_key(scope_id), payload)
+
+    async def _clear_story_state(self, scope_id: str) -> None:
+        try:
+            await self.delete_kv_data(self._story_key(scope_id))
+        except Exception:
+            pass
+
     # ========== 记忆存取 ==========
     async def _load_memories_internal(self, scope_id: str) -> list:
         if scope_id in self._memory_cache:
@@ -495,13 +688,15 @@ class CoreMixin:
             self._cache_put(self._memory_cache, scope_id, [])
             return []
         if isinstance(data, dict) and "memories" in data:
-            self._cache_put(self._memory_cache, scope_id, list(data["memories"]))
+            memories = self._upgrade_loaded_memories(list(data["memories"]))
+            self._cache_put(self._memory_cache, scope_id, memories)
             await self._register_scope(scope_id)
-            return list(data["memories"])
+            return list(memories)
         if isinstance(data, list):
-            self._cache_put(self._memory_cache, scope_id, list(data))
+            memories = self._upgrade_loaded_memories(list(data))
+            self._cache_put(self._memory_cache, scope_id, memories)
             await self._register_scope(scope_id)
-            return list(data)
+            return list(memories)
         self._cache_put(self._memory_cache, scope_id, [])
         return []
 
@@ -515,6 +710,47 @@ class CoreMixin:
         rc = getattr(self, "_retrieval_cache", None)
         if rc:
             rc.clear()
+        pc = getattr(self, "_page_api_cache", None)
+        if isinstance(pc, dict):
+            pc.clear()
+        self._overview_dirty = True
+
+    async def _load_scope_epoch(self, scope_id: str) -> str:
+        try:
+            key = getattr(self, "_KV_SUMMARY_EPOCH_PREFIX", "ltm_summary_epoch_") + scope_id
+            return str(await self.get_kv_data(key, "") or "")
+        except Exception:
+            return ""
+
+    async def _bump_scope_epoch(self, scope_id: str) -> str:
+        """作用域被清空/替换时递增代际；旧总结任务据此丢弃写回。"""
+        token = uuid.uuid4().hex
+        try:
+            key = getattr(self, "_KV_SUMMARY_EPOCH_PREFIX", "ltm_summary_epoch_") + scope_id
+            await self.put_kv_data(key, token)
+        except Exception as e:
+            logger.debug(f"[长期记忆] 递增作用域代际失败: {e}")
+        return token
+
+    def _backup_meta_key(self, scope_id: str) -> str:
+        prefix = getattr(self, "_KV_MEMORIES_BACKUP_META_PREFIX", "ltm_memories_backup_meta_")
+        return prefix + scope_id
+
+    async def _save_memory_backup(self, scope_id: str, payload: dict):
+        """写完整备份，并写一份轻量元数据供 /memories 判断是否存在备份。
+
+        完整备份里含 embedding，2~3MB 很常见；管理页只需知道“有没有备份、时间”，
+        不能每次列表都读取整份备份（否则 JSON 解码+deepcopy 会卡事件循环）。
+        """
+        await self.put_kv_data(getattr(self, "_KV_MEMORIES_BACKUP_PREFIX", "ltm_memories_backup_") + scope_id, payload)
+        try:
+            await self.put_kv_data(self._backup_meta_key(scope_id), {
+                "timestamp": float(payload.get("timestamp") or time.time()),
+                "count": len(payload.get("memories") or []),
+                "reason": str(payload.get("reason") or ""),
+            })
+        except Exception as e:
+            logger.debug(f"[长期记忆] 备份元数据写入失败（不影响备份）: {e}")
 
     async def _backup_memories_snapshot(self, scope_id: str, reason: str = "") -> int:
         """清空/迁移前把记忆快照到备份键，供「↩ 回滚到备份」恢复。
@@ -527,7 +763,7 @@ class CoreMixin:
             mems = await self._load_memories(scope_id)
             if not mems:
                 return 0
-            await self.put_kv_data(self._KV_MEMORIES_BACKUP_PREFIX + scope_id, {
+            await self._save_memory_backup(scope_id, {
                 "timestamp": time.time(),
                 "memories": mems,
                 "reason": reason or "clear",
@@ -541,10 +777,10 @@ class CoreMixin:
     def _select_retained(self, memories: list, limit: int) -> list:
         """挑选要保留的记忆，保持原有时间顺序。
 
-        留存价值 = (0.55 × 重要性归一 + 0.45 × 新鲜度) × 类型权重
-          · 重要性：(importance-1)/4 —— 姓名/联系方式这类高价值信息优先保留
-          · 新鲜度：exp(-λ × 天数)，λ 复用 memory_decay_lambda
-          · 类型：summary 权重 1.0，raw 原始记录 0.6（总结比原始流水更有留存价值）
+        留存价值：
+          · 类脑模式：0.45×重要性 + 0.25×显著性 + 0.30×可提取性（FSRS-lite）× 类型权重
+          · 旧模式  ：(0.55×重要性归一 + 0.45×新鲜度) × 类型权重
+          类型权重：summary 1.0，raw 原始记录 0.6（总结比原始流水更有留存价值）
         """
         if len(memories) <= limit:
             return list(memories)
@@ -552,6 +788,8 @@ class CoreMixin:
             decay_lambda = float(self._get_config("memory_decay_lambda", 0.02))
         except (TypeError, ValueError):
             decay_lambda = 0.02
+        brain_on = self._brain_on()
+        model = self._forgetting_model() if brain_on else "exp"
         now = time.time()
         scored = []
         for idx, m in enumerate(memories):
@@ -564,10 +802,18 @@ class CoreMixin:
                 ts = float(m.get("timestamp") or now)
             except (TypeError, ValueError):
                 ts = now
-            age_days = max(0.0, (now - ts) / 86400.0)
-            recency = math.exp(-decay_lambda * age_days)
-            type_w = 1.0 if m.get("type") == "summary" else 0.6
-            value = (0.55 * imp_norm + 0.45 * recency) * type_w
+            type_w = 1.0 if (m.get("type") == "summary" or m.get("raw_memory") or m.get("always_inject")) else 0.6
+            if brain_on:
+                recency = brain.recency_factor(m, now, model, decay_lambda)
+                try:
+                    salience = max(0.0, min(1.0, float(m.get("salience") or imp_norm)))
+                except (TypeError, ValueError):
+                    salience = imp_norm
+                value = (0.45 * imp_norm + 0.25 * salience + 0.30 * recency) * type_w
+            else:
+                age_days = max(0.0, (now - ts) / 86400.0)
+                recency = math.exp(-decay_lambda * age_days)
+                value = (0.55 * imp_norm + 0.45 * recency) * type_w
             scored.append((value, idx))
         # 价值高的优先保留；价值并列时保留较新的（idx 大）
         scored.sort(key=lambda x: (-x[0], -x[1]))
@@ -605,6 +851,10 @@ class CoreMixin:
         key = self._KV_BUFFER_PREFIX + scope_id
         await self.put_kv_data(key, buffer)
         self._cache_put(self._buffer_cache, scope_id, list(buffer))
+        pc = getattr(self, "_page_api_cache", None)
+        if isinstance(pc, dict):
+            pc.clear()
+        self._overview_dirty = True
 
     async def _load_buffer(self, scope_id: str) -> list:
         async with self._get_buffer_lock(scope_id):
@@ -638,6 +888,136 @@ class CoreMixin:
     async def _save_profile(self, scope_id: str, text: str):
         async with self._get_profile_lock(scope_id):
             await self._save_profile_internal(scope_id, text)
+
+    # ========== 神经调质（压力 / 亲近，慢状态） ==========
+    def _hormone_settings(self):
+        """返回 (stress_half_life, bond_half_life) 或 None（关闭）。"""
+        if not (self._brain_on()
+                and bool(self._get_config("brain_hormone_enabled", True))
+                and bool(self._get_config("brain_amygdala_enabled", True))):
+            return None
+        try:
+            stress_hl = float(self._get_config("brain_hormone_stress_half_life_hours", 6.0))
+        except (TypeError, ValueError):
+            stress_hl = 6.0
+        try:
+            bond_hl = float(self._get_config("brain_hormone_bond_half_life_hours", 48.0))
+        except (TypeError, ValueError):
+            bond_hl = 48.0
+        return max(0.5, stress_hl), max(1.0, bond_hl)
+
+    async def _load_hormones(self, scope_id: str) -> dict:
+        settings = self._hormone_settings()
+        now = time.time()
+        if settings is None:
+            return brain.hormone_default(now)
+        cache = getattr(self, "_hormone_cache", None)
+        if cache is None:
+            cache = {}
+            self._hormone_cache = cache
+        raw = cache.get(scope_id)
+        if raw is None:
+            prefix = getattr(self, "_KV_HORMONE_PREFIX", "ltm_hormones_")
+            raw = await self.get_kv_data(prefix + scope_id, {})
+        state = brain.decay_hormones(raw, now, settings[0], settings[1])
+        self._cache_put(cache, scope_id, state, max_size=200)
+        return state
+
+    async def _save_hormones(self, scope_id: str, state: dict) -> None:
+        if self._hormone_settings() is None:
+            return
+        cache = getattr(self, "_hormone_cache", None)
+        if cache is None:
+            cache = {}
+            self._hormone_cache = cache
+        await self.put_kv_data(getattr(self, "_KV_HORMONE_PREFIX", "ltm_hormones_") + scope_id, state)
+        self._cache_put(cache, scope_id, state, max_size=200)
+
+    async def _load_sleep_report(self, scope_id: str) -> dict:
+        raw = await self.get_kv_data(
+            getattr(self, "_KV_SLEEP_REPORT_PREFIX", "ltm_sleep_report_") + scope_id, {})
+        return raw if isinstance(raw, dict) else {}
+
+    async def _sleep_consolidate(self, scope_id: str, auto: bool = False) -> dict:
+        """执行一次睡眠式整理；auto=True 时受 brain_sleep_enabled 控制。"""
+        if auto and not bool(self._get_config("brain_sleep_enabled", False)):
+            return {"skipped": True, "reason": "disabled"}
+        started = time.time()
+        try:
+            dup_thr = float(self._get_config("brain_sleep_duplicate_threshold", 0.94))
+        except (TypeError, ValueError):
+            dup_thr = 0.94
+        try:
+            archive_days = int(self._get_config("brain_sleep_archive_days", 120))
+        except (TypeError, ValueError):
+            archive_days = 120
+        try:
+            protect_imp = int(self._get_config("brain_sleep_protect_importance", 4))
+        except (TypeError, ValueError):
+            protect_imp = 4
+        protect_imp = max(1, min(5, protect_imp))
+
+        removed_ids = []
+        async with self._get_memory_lock(scope_id):
+            mems = await self._load_memories_internal(scope_id)
+            # consolidate 是纯 CPU（近重复聚类 + 大规模向量），放到线程里，
+            # 否则 200+ 条记忆时会阻塞 AstrBot 事件循环十几秒。
+            if hasattr(asyncio, "to_thread"):
+                new_mems, report = await asyncio.to_thread(
+                    consolidation.consolidate, mems, started,
+                    duplicate_threshold=dup_thr,
+                    archive_days=archive_days,
+                    protect_importance=protect_imp,
+                )
+            else:
+                new_mems, report = consolidation.consolidate(
+                    mems, started, duplicate_threshold=dup_thr,
+                    archive_days=archive_days, protect_importance=protect_imp,
+                )
+            removed_ids = list(report.get("removed_ids") or [])
+            if report.get("changed"):
+                # 睡眠整理会合并/归档记忆：先留一份原样快照，便于管理页回滚。
+                # 不覆盖已有的清空/迁移/重整备份，避免自动任务破坏更早的恢复点。
+                backup_key = getattr(self, "_KV_MEMORIES_BACKUP_PREFIX", "ltm_memories_backup_") + scope_id
+                meta_key = self._backup_meta_key(scope_id)
+                meta = await self.get_kv_data(meta_key, None)
+                has_existing = isinstance(meta, dict)
+                if not has_existing:
+                    existing = await self.get_kv_data(backup_key, None)
+                    has_existing = isinstance(existing, dict)
+                    if has_existing:
+                        try:
+                            await self.put_kv_data(meta_key, {
+                                "timestamp": float(existing.get("timestamp") or 0),
+                                "count": len(existing.get("memories") or []),
+                                "reason": str(existing.get("reason") or ""),
+                            })
+                        except Exception:
+                            pass
+                if not has_existing:
+                    try:
+                        snapshot = await asyncio.to_thread(copy.deepcopy, mems)
+                    except Exception:
+                        snapshot = copy.deepcopy(mems)
+                    await self._save_memory_backup(scope_id, {
+                        "timestamp": started,
+                        "reason": "睡眠整理前自动备份",
+                        "memories": snapshot,
+                    })
+                    report["backup"] = True
+                await self._save_memories_internal(scope_id, new_mems)
+            report["duration_ms"] = int((time.time() - started) * 1000)
+            prefix = getattr(self, "_KV_SLEEP_REPORT_PREFIX", "ltm_sleep_report_")
+            last_prefix = getattr(self, "_KV_SLEEP_LAST_PREFIX", "ltm_sleep_last_")
+            await self.put_kv_data(prefix + scope_id, report)
+            await self.put_kv_data(last_prefix + scope_id, started)
+        chroma_ids = removed_ids + list(report.get("archived_ids") or [])
+        if chroma_ids and self._get_config("chromadb_enabled", False):
+            try:
+                await self._chroma_delete_memories(scope_id, chroma_ids)
+            except Exception as e:
+                logger.debug(f"[长期记忆] 睡眠整理清理 Chroma 失败（忽略）: {e}")
+        return report
 
     async def _load_last_summary_time(self, scope_id: str) -> float:
         key = self._KV_LAST_SUMMARY_PREFIX + scope_id
@@ -825,6 +1205,283 @@ class CoreMixin:
                 cache.pop(k, None)
         return out
 
+    # ========== 类脑检索：工作记忆 + 联想扩散 + 提取强化 ==========
+    def _brain_rerank(self, scope_id: str, query_vec, scored: list,
+                      memories: list, threshold: float) -> tuple:
+        """工作记忆激活 + 联想扩散：给候选记忆加成，返回 (scored, via_map)。
+
+        三个来源的激活：
+          1. 向量命中（当前查询直接相似）
+          2. 工作记忆（最近几轮被召回的余温，要求与当前查询仍有最低相似度）
+          3. 联想边扩散（沿 links 走 1~2 跳，带相似度护栏防止跑题）
+        """
+        via_map: dict = {}
+        try:
+            now = time.time()
+            sim_pairs = brain.cosine_scores(query_vec, memories) if query_vec else []
+            sim_map = {}
+            by_id = {}
+            for mem, sim in sim_pairs:
+                mid = mem.get("id") if isinstance(mem, dict) else None
+                if mid:
+                    sim_map[mid] = float(sim)
+                    by_id[mid] = mem
+            for mem in memories or []:
+                if isinstance(mem, dict) and mem.get("id") and mem["id"] not in by_id:
+                    by_id[mem["id"]] = mem
+            try:
+                threshold_v = float(threshold or 0.0)
+            except (TypeError, ValueError):
+                threshold_v = 0.0
+            guard = threshold_v * 0.55
+
+            # ---- 种子：向量命中 + 工作记忆 ----
+            seeds = {}
+            for mem, score in scored:
+                mid = mem.get("id") if isinstance(mem, dict) else None
+                if mid:
+                    try:
+                        seeds[mid] = max(float(score), 0.0)
+                    except (TypeError, ValueError):
+                        continue
+            wm_act = {}
+            vector_seed_ids = set(seeds)
+            if self._get_config("brain_wm_enabled", True):
+                try:
+                    wm_items = brain.wm_decay(
+                        [dict(it) for it in (self._brain_rt()["wm"].get(scope_id) or [])],
+                        now, self._get_config("brain_wm_tau_minutes", 10) or 10,
+                    )
+                except Exception:
+                    wm_items = []
+                for it in wm_items:
+                    mid = it.get("id")
+                    if not mid or mid not in by_id:
+                        continue
+                    # 工作记忆是"上下文"而非"直接命中"：与当前查询相似度太低的不参与
+                    if sim_map.get(mid, 0.0) >= guard:
+                        wm_act[mid] = float(it.get("act") or 0.0)
+                        seeds[mid] = max(seeds.get(mid, 0.0), float(it.get("act") or 0.0) * 0.6)
+
+            # ---- 扩散激活 ----
+            act, via = {}, {}
+            if self._get_config("brain_spread_enabled", True) and seeds:
+                try:
+                    hops = int(self._get_config("brain_spread_hops", 2) or 2)
+                except (TypeError, ValueError):
+                    hops = 2
+                try:
+                    decay = float(self._get_config("brain_spread_decay", 0.5) or 0.5)
+                except (TypeError, ValueError):
+                    decay = 0.5
+                act, via = brain.spread_activation(
+                    seeds, by_id, sim_map, hops=max(1, min(3, hops)),
+                    decay=decay, guard=guard, now=now,
+                )
+            else:
+                act = dict(seeds)
+                via = {mid: ("vector" if mid in vector_seed_ids else "wm") for mid in seeds}
+            for mid, a in wm_act.items():
+                act[mid] = max(float(act.get(mid) or 0.0), float(a))
+                if mid not in vector_seed_ids:
+                    via[mid] = "wm"
+
+            # ---- 候选合并：原候选 + 联想激活且过相似度护栏的记忆 ----
+            merged = {}
+            for mem, score in scored:
+                mid = mem.get("id") if isinstance(mem, dict) else None
+                if mid:
+                    try:
+                        merged[mid] = (mem, float(score))
+                    except (TypeError, ValueError):
+                        merged[mid] = (mem, 0.0)
+            for mid, _a in act.items():
+                if mid in merged or mid not in by_id:
+                    continue
+                if sim_map.get(mid, 0.0) >= guard:
+                    merged[mid] = (by_id[mid], float(sim_map.get(mid, 0.0)))
+            try:
+                gain = float(self._get_config("brain_assoc_boost", 0.25) or 0.0)
+            except (TypeError, ValueError):
+                gain = 0.25
+            return brain.boost_scores(list(merged.values()), act, gain=gain), via
+        except Exception as e:
+            logger.debug(f"[长期记忆] 类脑重排失败，回退普通排序: {e}")
+            return scored, via_map
+
+    def _record_recall_trace(self, scope_id: str, memories: list, via: dict,
+                             pool: list = None) -> None:
+        """记录本轮召回路径（供 /ltm_why 查看"我是怎么想起这条的"）。"""
+        try:
+            id_text = {}
+            for mem in (pool or memories) or []:
+                if isinstance(mem, dict) and mem.get("id"):
+                    id_text[mem["id"]] = (mem.get("text") or "")[:24]
+            trace = []
+            for mem in memories or []:
+                if not isinstance(mem, dict):
+                    continue
+                mid = mem.get("id")
+                raw_via = (via or {}).get(mid, "vector")
+                if raw_via in ("wm", "vector"):
+                    via_cn = "工作记忆余温" if raw_via == "wm" else "向量相似"
+                else:
+                    via_cn = f"联想自「{id_text.get(raw_via, raw_via)}」"
+                trace.append({
+                    "id": mid,
+                    "text": (mem.get("text") or "")[:60],
+                    "via": via_cn,
+                    "salience": round(float(mem.get("salience") or 0.0), 2),
+                    "stability": round(float(mem.get("stability") or 0.0), 2),
+                })
+            rt = self._brain_rt()
+            rt["trace"][scope_id] = trace
+            self._brain_rt_trim(rt)
+        except Exception:
+            pass
+
+    def _update_working_memory(self, scope_id: str, memories: list) -> None:
+        """本轮召回的记忆进入工作记忆（激活余温，供下一轮检索加成）。"""
+        if not self._brain_on():
+            return
+        try:
+            if not self._get_config("brain_wm_enabled", True):
+                return
+            rt = self._brain_rt()
+            now = time.time()
+            items = brain.wm_decay(
+                [dict(it) for it in (rt["wm"].get(scope_id) or [])], now,
+                self._get_config("brain_wm_tau_minutes", 10) or 10,
+            )
+            ids = [m.get("id") for m in memories or []
+                   if isinstance(m, dict) and m.get("id")]
+            rt["wm"][scope_id] = brain.wm_activate(
+                items, ids, now, self._get_config("brain_wm_capacity", 4) or 4)
+            self._brain_rt_trim(rt)
+        except Exception as e:
+            logger.debug(f"[长期记忆] 工作记忆更新失败: {e}")
+
+    def _touch_access(self, scope_id: str, memories: list) -> None:
+        """提取强化：被召回 = 成功提取 → 刷新 last_access / access_count，强化稳定性。
+
+        这是"越用越牢"的核心：同一条记忆被反复召回后，FSRS 稳定性上升、衰减变慢；
+        一起被召回的記憶之间还会加强联想边（Hebbian）。
+        """
+        if not self._brain_on() or not memories:
+            return
+        try:
+            now = time.time()
+            amygdala_on = bool(self._get_config("brain_amygdala_enabled", True))
+            try:
+                boost = float(self._get_config("brain_access_boost", 0.35) or 0.0)
+            except (TypeError, ValueError):
+                boost = 0.35
+            touched = []
+            for mem in memories:
+                if not isinstance(mem, dict) or not mem.get("id"):
+                    continue
+                try:
+                    last = float(mem.get("last_access") or mem.get("timestamp") or now)
+                except (TypeError, ValueError):
+                    last = now
+                age_days = max(0.0, (now - last) / 86400.0)
+                try:
+                    stability = float(mem.get("stability") or 0.0)
+                except (TypeError, ValueError):
+                    stability = 0.0
+                if stability <= 0:
+                    stability = brain.initial_stability(
+                        brain.importance_norm(mem.get("importance")),
+                        float(mem.get("salience") or 0.0),
+                        float(mem.get("arousal") or 0.0),
+                    )
+                r = brain.retrievability(age_days, stability)
+                try:
+                    arousal_mem = float(mem.get("arousal") or 0.0) if amygdala_on else 0.0
+                except (TypeError, ValueError):
+                    arousal_mem = 0.0
+                mem["stability"] = round(brain.reinforce_stability(
+                    stability, r, boost, arousal_mem), 4)
+                mem["last_access"] = now
+                try:
+                    mem["access_count"] = int(mem.get("access_count") or 0) + 1
+                except (TypeError, ValueError):
+                    mem["access_count"] = 1
+                touched.append(mem)
+            if self._get_config("brain_link_enabled", True) and len(touched) >= 2:
+                try:
+                    link_cap = int(self._get_config("brain_link_cap", 8) or 8)
+                except (TypeError, ValueError):
+                    link_cap = 8
+                for i, mem_i in enumerate(touched):
+                    for j, mem_j in enumerate(touched):
+                        if i == j:
+                            continue
+                        brain.hebbian_strengthen(mem_i, mem_j.get("id"), 0.05, now, cap=link_cap)
+            self._schedule_access_flush(scope_id)
+        except Exception as e:
+            logger.debug(f"[长期记忆] 提取强化失败（忽略）: {e}")
+
+    def _schedule_access_flush(self, scope_id: str) -> None:
+        """提取强化是高频写：按 brain_access_flush_seconds 合并落盘，避免每轮全量 KV 写。"""
+        rt = self._brain_rt()
+        try:
+            flush_s = max(10, int(self._get_config("brain_access_flush_seconds", 300) or 300))
+        except (TypeError, ValueError):
+            flush_s = 300
+        now = time.time()
+        rt["access_dirty"].add(scope_id)
+        self._brain_rt_trim(rt)
+        if scope_id in rt["access_flushing"]:
+            return
+        try:
+            last = float(rt["access_flush_at"].get(scope_id) or 0.0)
+        except (TypeError, ValueError):
+            last = 0.0
+        if now - last < flush_s:
+            return
+        rt["access_flushing"].add(scope_id)
+        try:
+            asyncio.create_task(self._flush_access(scope_id))
+        except RuntimeError:
+            rt["access_flushing"].discard(scope_id)
+
+    async def _flush_access(self, scope_id: str) -> None:
+        rt = self._brain_rt()
+        try:
+            await asyncio.sleep(0)
+            async with self._get_memory_lock(scope_id):
+                mems = await self._load_memories_internal(scope_id)
+                await self._save_memories_internal(scope_id, mems)
+            rt["access_flush_at"][scope_id] = time.time()
+            rt["access_dirty"].discard(scope_id)
+        except Exception as e:
+            logger.debug(f"[长期记忆] 回写提取强化失败: {e}")
+        finally:
+            rt["access_flushing"].discard(scope_id)
+
+    async def _load_pinned_raw_memories(self, scope_id: str) -> list:
+        """返回必须注入的原始记忆（人工注入的当前剧情事件）。
+
+        不受上下文窗口 75% 门槛和相似度阈值限制；按事件时间升序，取最近 N 条。
+        """
+        try:
+            memories = await self._load_memories(scope_id)
+        except Exception:
+            return []
+        raw = [
+            m for m in memories
+            if isinstance(m, dict)
+            and m.get("type") == "raw"
+            and (m.get("raw_memory") or m.get("always_inject"))
+            and not m.get("archived")
+        ]
+        try:
+            raw.sort(key=lambda m: float(m.get("timestamp") or 0))
+        except (TypeError, ValueError):
+            pass
+        return raw[-_RAW_MEMORY_MAX_ITEMS:]
+
     async def _retrieve_memories(self, scope_id: str, query_text: str):
         """带短期缓存的记忆检索：近义查询直接命中缓存，避免重复 embedding API 调用与排序。
         记忆写入（_save_memories_internal）会使缓存失效。
@@ -842,6 +1499,8 @@ class CoreMixin:
             return list(hit[0])
 
         result = await self._retrieve_memories_uncached(scope_id, query_text, top_k, threshold)
+        # 类脑：本轮召回结果进入工作记忆（下一轮检索的激活余温）
+        self._update_working_memory(scope_id, result)
 
         # 缓存结果（含空结果，避免高频冷查询反复打 embedding API）
         cache[cache_key] = (result, time.time())
@@ -854,36 +1513,82 @@ class CoreMixin:
 
     async def _retrieve_memories_uncached(self, scope_id: str, query_text: str,
                                            top_k: int, threshold: float) -> list:
+        hormones = await self._load_hormones(scope_id)
+        variants = queryutil.split_query_facets(query_text)
         # ---- ChromaDB 路径（优先） ----
         if self._get_config("chromadb_enabled", False):
-            query_vec = await self._embed_text(query_text)
-            if query_vec:
-                # 多取候选（top_k 的数倍）以便后续去重/多样性挑选有选择空间
+            try:
+                query_vecs = await self._embed_texts(variants, max_retries=1)
+            except Exception:
+                query_vecs = []
+            query_vecs = [self._normalize_vector(v) for v in query_vecs if v]
+            if query_vecs:
+                # 多个子查询分别召回，按 id 取最高相似度，避免复合问题被平均
                 fetch_k = max(top_k * 4, 12)
-                chroma_results = await self._chroma_search(scope_id, query_vec, fetch_k, threshold)
+                merged = {}
+                for qv in query_vecs:
+                    chroma_results = await self._chroma_search(
+                        scope_id, qv, fetch_k, max(0.0, float(threshold) - 0.15))
+                    for item in chroma_results:
+                        mid = item.get("id")
+                        if mid not in merged or item.get("similarity", 0) > merged[mid].get("similarity", 0):
+                            merged[mid] = item
+                chroma_results = list(merged.values())
                 if chroma_results:
+                    for item in chroma_results:
+                        lex = max(queryutil.lexical_boost(v, item.get("text", ""))
+                                  for v in variants)
+                        item["similarity"] = min(
+                            1.0, float(item.get("similarity") or 0.0) + 0.12 * lex)
+                    query_vec = query_vecs[0]
+                    # 类脑字段（links/stability/salience）只存在 KV 里，不在 Chroma metadata 中，
+                    # 因此做类脑重排时要回读 KV 拿完整记忆体，用它替换 Chroma 的精简条目。
+                    memories_full = None
+                    full_map = {}
+                    if self._brain_rerank_enabled():
+                        memories_full = await self._load_memories(scope_id)
+                        full_map = {m.get("id"): m for m in memories_full if isinstance(m, dict)}
                     scored = []
                     for item in chroma_results:
-                        scored.append(({
+                        base = full_map.get(item.get("id")) or {
                             "id": item["id"], "text": item["text"], "type": item["type"],
                             "timestamp": item["timestamp"], "importance": item.get("importance", 3),
                             "tags": item.get("tags", []),
                             # 透传向量，使近重复剔除与 MMR 在 ChromaDB 路径同样生效
                             "embedding": item.get("embedding"), "dialog_ids": [],
-                        }, item["similarity"]))
-                    return self._rank_and_truncate(scored, top_k, threshold)
+                        }
+                        scored.append((base, item["similarity"]))
+                    via = {}
+                    if memories_full is not None:
+                        scored, via = self._brain_rerank(
+                            scope_id, query_vec, scored, memories_full, threshold)
+                    final = self._rank_and_truncate(scored, top_k, threshold, hormones)
+                    self._record_recall_trace(scope_id, final, via, memories_full or [])
+                    return final
             logger.debug("[长期记忆] ChromaDB 未返回结果，回退 NumPy 检索")
 
         # ---- NumPy 路径（回退 / 默认） ----
         memories = await self._load_memories(scope_id)
-        searchable = [m for m in memories if m.get("type") == "summary" and not m.get("_embed_failed")]
+        searchable = [m for m in memories
+                      if m.get("type") == "summary"
+                      and not m.get("_embed_failed")
+                      and not m.get("archived")]
         if not searchable:
             return []
 
-        query_vec = await self._embed_text(query_text)
-        if not query_vec:
+        query_vecs = []
+        try:
+            query_vecs = await self._embed_texts(variants, max_retries=1)
+        except Exception:
+            query_vecs = []
+        query_vecs = [self._normalize_vector(v) for v in query_vecs if v]
+        if not query_vecs:
+            single = await self._embed_text(query_text)
+            if single:
+                query_vecs = [self._normalize_vector(single)]
+        if not query_vecs:
             return []
-        query_vec = self._normalize_vector(query_vec)  # 确保查询向量已归一化（兼容旧数据）
+        query_vec = query_vecs[0]
 
         valid, valid_vecs = [], []
         for m in searchable:
@@ -908,8 +1613,42 @@ class CoreMixin:
         if not filtered_vecs:
             return []
 
-        sims = self._batch_dot_product(query_vec, filtered_vecs)
-        scored = [(filtered[i], s) for i, s in enumerate(sims) if s >= threshold]
+        # 每个子查询各算一遍，取最大相似度；事实级索引再取该记忆内最相关的一条事实。
+        fact_vecs = []
+        fact_owner = []
+        fact_texts = {}
+        for i, m in enumerate(filtered):
+            for f in (m.get("facts") or []):
+                if not isinstance(f, dict):
+                    continue
+                v = f.get("embedding")
+                if isinstance(v, (list, tuple)) and len(v) == dim:
+                    fact_vecs.append(v)
+                    fact_owner.append(i)
+                    fact_texts.setdefault(i, []).append(str(f.get("text") or ""))
+        per_query = [self._batch_dot_product(qv, filtered_vecs) for qv in query_vecs]
+        fact_best = {}
+        if fact_vecs:
+            for qv in query_vecs:
+                try:
+                    fscores = self._batch_dot_product(qv, fact_vecs)
+                except Exception:
+                    continue
+                for j, s in enumerate(fscores):
+                    owner = fact_owner[j]
+                    if float(s) > fact_best.get(owner, -1.0):
+                        fact_best[owner] = float(s)
+        base_scored = []
+        for i, m in enumerate(filtered):
+            best = max(float(col[i]) for col in per_query)
+            if i in fact_best:
+                best = max(best, fact_best[i])
+            texts = [m.get("text", "")] + fact_texts.get(i, [])
+            lex = max(queryutil.lexical_boost(v, t) for v in variants for t in texts)
+            base_scored.append((m, min(1.0, best + 0.12 * lex)))
+        # 类脑模式把候选池放宽到 threshold×0.75，让联想扩散/提取强化有发挥空间
+        cut = float(threshold) * 0.75 if self._brain_rerank_enabled() else threshold
+        scored = [(m, s) for m, s in base_scored if s >= cut]
 
         # 重排（异步）
         rerank = self._get_rerank_provider()
@@ -944,35 +1683,96 @@ class CoreMixin:
             except Exception:
                 pass
 
-        return self._rank_and_truncate(scored, top_k, threshold)
+        # 类脑：工作记忆激活 + 联想扩散（失败时静默回退普通排序）
+        via = {}
+        if self._brain_rerank_enabled():
+            scored, via = self._brain_rerank(scope_id, query_vec, scored, filtered, threshold)
 
-    def _rank_and_truncate(self, scored: list, top_k: int, threshold: float) -> list:
-        """排序管线：衰减 → 重要性加权 → 排序 → 截断。返回记忆对象列表。"""
+        final = self._rank_and_truncate(scored, top_k, threshold, hormones)
+        self._record_recall_trace(scope_id, final, via, filtered)
+        return final
+
+    def _rank_and_truncate(self, scored: list, top_k: int, threshold: float,
+                           hormones: dict = None) -> list:
+        """排序管线：遗忘 → 显著性/重要性 → 排序 → 截断。返回记忆对象列表。
+
+        类脑模式（brain_enabled）：
+          · 遗忘用 FSRS-lite：score × (0.55 + 0.45·√R)，被成功提取过的旧记忆更牢
+          · 排序权重混入 salience（编码显著性）
+        关闭后回退旧行为（exp(-λ·天) + 纯重要性加权）。
+        """
         if not scored:
             return []
+        scored = [(m, s) for m, s in scored
+                  if not (isinstance(m, dict) and m.get("archived"))]
+        if not scored:
+            return []
+        brain_on = self._brain_on()
+        model = self._forgetting_model() if brain_on else "exp"
+        if brain_on and hormones:
+            try:
+                hw = float(self._get_config("brain_hormone_weight", 0.12))
+            except (TypeError, ValueError):
+                hw = 0.12
+            scored = [(m, s * brain.hormone_score_multiplier(hormones, m, hw))
+                      for m, s in scored]
 
-        # ---- 记忆衰减 ----
+        # 关闭衰减时，旧的阈值过滤发生在检索阶段（候选池 = sim ≥ threshold）；
+        # 类脑重排会放宽候选池并允许联想加分，这里补回相关性下限，避免低相关记忆被注入。
+        if brain_on and self._brain_rerank_enabled() and not self._get_config("memory_decay_enabled", True):
+            try:
+                thr = float(threshold)
+            except (TypeError, ValueError):
+                thr = 0.0
+            if thr > 0:
+                scored = [(m, s) for m, s in scored if s >= thr]
+
+        # ---- 遗忘 ----
         if self._get_config("memory_decay_enabled", True):
-            decay_lambda = self._get_config("memory_decay_lambda", 0.02)
-            if decay_lambda > 0:
-                now = time.time()
-                decayed = []
+            now = time.time()
+            decayed = []
+            if brain_on and model == "fsrs":
                 for mem, score in scored:
-                    age_days = (now - mem.get("timestamp", now)) / 86400.0
-                    decay = math.exp(-decay_lambda * max(age_days, 0))
-                    adjusted = score * decay
+                    rec = brain.recency_factor(mem, now, "fsrs")
+                    adjusted = score * (0.55 + 0.45 * math.sqrt(max(0.0, rec)))
                     decayed.append((mem, adjusted))
                 scored = [(m, s) for m, s in decayed if s >= threshold]
+            else:
+                try:
+                    decay_lambda = float(self._get_config("memory_decay_lambda", 0.02))
+                except (TypeError, ValueError):
+                    decay_lambda = 0.02
+                if decay_lambda > 0:
+                    for mem, score in scored:
+                        age_days = (now - mem.get("timestamp", now)) / 86400.0
+                        decay = math.exp(-decay_lambda * max(age_days, 0))
+                        decayed.append((mem, score * decay))
+                    scored = [(m, s) for m, s in decayed if s >= threshold]
 
-        # ---- 重要性加权 ----
+        # ---- 显著性 / 重要性加权 ----
         if self._get_config("memory_importance_enabled", True):
-            imp_weight = self._get_config("memory_importance_weight", 0.3)
+            try:
+                imp_weight = float(self._get_config("memory_importance_weight", 0.3))
+            except (TypeError, ValueError):
+                imp_weight = 0.3
             if imp_weight > 0:
+                salience_on = brain_on and bool(self._get_config("brain_salience_enabled", True))
                 imp_scored = []
                 for mem, score in scored:
-                    imp = max(1, min(5, mem.get("importance", 3)))
+                    try:
+                        imp = max(1, min(5, int(mem.get("importance", 3))))
+                    except (TypeError, ValueError):
+                        imp = 3
                     imp_norm = (imp - 1) / 4.0
-                    adjusted = score * (1 - imp_weight) + imp_norm * imp_weight
+                    if salience_on:
+                        try:
+                            sal = max(0.0, min(1.0, float(mem.get("salience") or imp_norm)))
+                        except (TypeError, ValueError):
+                            sal = imp_norm
+                        priority = 0.7 * imp_norm + 0.3 * sal
+                    else:
+                        priority = imp_norm
+                    adjusted = score * (1 - imp_weight) + priority * imp_weight
                     imp_scored.append((mem, adjusted))
                 scored = imp_scored
 
@@ -1005,6 +1805,14 @@ class CoreMixin:
                 if self._pair_similarity(mem, km) >= 0.95:
                     dup = True
                     break
+                # 同一事实被不同总结拆成多条时，父向量可能只有 0.85~0.94；
+                # 事实级向量命中 0.86 就应让位，避免 top_k 被同一件事占满。
+                try:
+                    if self._fact_pair_similarity(mem, km) >= 0.86:
+                        dup = True
+                        break
+                except Exception:
+                    pass
             if not dup:
                 kept.append((mem, score))
         return kept
@@ -1033,17 +1841,55 @@ class CoreMixin:
 
     @classmethod
     def _pair_similarity(cls, m1: dict, m2: dict) -> float:
-        """两条记忆的相似度：优先用已 L2 归一化向量的点积，缺失时退回文本 2-gram Jaccard。"""
+        """两条记忆的相似度：父向量/文本 + 事实级单元的最大相似度。"""
+        base = 0.0
         v1, v2 = m1.get("embedding"), m2.get("embedding")
         if (isinstance(v1, (list, tuple)) and isinstance(v2, (list, tuple))
                 and v1 and len(v1) == len(v2)):
             try:
                 a = np.array(v1, dtype=np.float32)
                 b = np.array(v2, dtype=np.float32)
-                return max(0.0, min(1.0, float(a @ b)))
+                base = max(0.0, min(1.0, float(a @ b)))
             except Exception:
-                pass
-        return cls._text_similarity(m1.get("text", ""), m2.get("text", ""))
+                base = 0.0
+        else:
+            base = cls._text_similarity(m1.get("text", ""), m2.get("text", ""))
+        try:
+            fact_sim = cls._fact_pair_similarity(m1, m2)
+        except Exception:
+            fact_sim = 0.0
+        return max(base, fact_sim)
+
+    @classmethod
+    def _fact_pair_similarity(cls, m1: dict, m2: dict) -> float:
+        """比较两条记忆内部的事实单元；用于压制同一事实被拆成多条的情况。"""
+        f1 = [f for f in (m1.get("facts") or []) if isinstance(f, dict)]
+        f2 = [f for f in (m2.get("facts") or []) if isinstance(f, dict)]
+        if not f1 or not f2:
+            return 0.0
+        best = 0.0
+        for a in f1:
+            ta = str(a.get("text") or "").strip()
+            if len(ta) < 4:
+                continue
+            va = a.get("embedding")
+            for b in f2:
+                tb = str(b.get("text") or "").strip()
+                if len(tb) < 4:
+                    continue
+                vb = b.get("embedding")
+                if (isinstance(va, (list, tuple)) and isinstance(vb, (list, tuple))
+                        and va and len(va) == len(vb)):
+                    try:
+                        sim = float(np.array(va, dtype=np.float32) @ np.array(vb, dtype=np.float32))
+                    except Exception:
+                        sim = 0.0
+                else:
+                    sim = cls._text_similarity(ta, tb)
+                if sim > best:
+                    best = min(1.0, max(0.0, sim))
+        return best
+
 
     @staticmethod
     def _text_similarity(t1: str, t2: str) -> float:
@@ -1076,33 +1922,282 @@ class CoreMixin:
         except Exception:
             pass
 
+    async def _fact_entries_for_text(self, text: str) -> list:
+        """把一条总结拆成事实级检索单元（带独立 embedding）。
+
+        原文仍然完整保留；事实只用于提高“一句话里包含多个事实”时的召回率。
+        单事实文本不重复建索引，父记忆的 embedding 已足够。
+        """
+        try:
+            parts = queryutil.split_facts(text)
+        except Exception:
+            return []
+        parts = [p for p in parts if str(p).strip()]
+        if len(parts) <= 1:
+            return []
+        try:
+            vecs = await self._embed_texts(parts, max_retries=1)
+        except Exception:
+            return []
+        out = []
+        for p, v in zip(parts, vecs):
+            if v:
+                out.append({"text": p, "embedding": self._normalize_vector(v)})
+        return out
+
+    async def _index_fact_memories(self, scope_id: str) -> dict:
+        """为指定作用域补齐事实索引；用于旧数据和第一次开启。"""
+        stats = {"indexed": 0, "skipped": 0, "errors": 0}
+        try:
+            async with self._get_memory_lock(scope_id):
+                mems = await self._load_memories_internal(scope_id)
+                pending = []
+                for m in mems:
+                    if not isinstance(m, dict):
+                        continue
+                    text = str(m.get("text") or "").strip()
+                    if m.get("type") != "summary" or not text:
+                        stats["skipped"] += 1
+                        continue
+                    facts = m.get("facts")
+                    if isinstance(facts, list) and facts and all(
+                            isinstance(f, dict) and f.get("embedding") for f in facts):
+                        stats["skipped"] += 1
+                        continue
+                    pending.append((m, text))
+                if not pending:
+                    return stats
+                all_parts = []
+                owner = []
+                for m, text in pending:
+                    try:
+                        parts = queryutil.split_facts(text)
+                    except Exception:
+                        parts = []
+                    parts = [p for p in parts if str(p).strip()]
+                    if len(parts) <= 1:
+                        stats["skipped"] += 1
+                        continue
+                    for p in parts:
+                        all_parts.append(p)
+                        owner.append(m)
+                if not all_parts:
+                    return stats
+                try:
+                    vecs = await self._embed_texts(all_parts, max_retries=1)
+                except Exception:
+                    stats["errors"] += 1
+                    return stats
+                by_mem = {}
+                for p, v, m in zip(all_parts, vecs, owner):
+                    if v:
+                        by_mem.setdefault(id(m), []).append(
+                            {"text": p, "embedding": self._normalize_vector(v)})
+                for m, _text in pending:
+                    entries = by_mem.get(id(m)) or []
+                    if entries:
+                        m["facts"] = entries
+                        stats["indexed"] += 1
+                await self._save_memories_internal(scope_id, mems)
+        except Exception as e:
+            logger.warning(f"[长期记忆] 事实索引失败 ({scope_id}): {e}")
+            stats["errors"] += 1
+        return stats
+
     async def _add_memory(self, scope_id, text, mem_type, dialog_ids=None,
-                          importance: int = 3, tags: list = None, narrative_time: str = ""):
-        need_embed = mem_type != "raw"
+                          importance: int = 3, tags: list = None, narrative_time: str = "",
+                          narrative_date: str = "", narrative_at: str = "",
+                          narrative_mode: str = "",
+                          arousal: float = 0.0, valence: float = 0.0, source: str = "",
+                          scope_epoch: str = None,
+                          force_embed: bool = False,
+                          raw_memory: bool = False,
+                          always_inject: bool = False,
+                          timestamp: float = None):
+        need_embed = mem_type != "raw" or bool(force_embed)
         embedding = None
         failed = False
         if need_embed:
             embedding = await self._embed_text(text)
             if embedding is None:
                 failed = True
+        fact_entries = []
+        if mem_type == "summary" and embedding and not failed:
+            fact_entries = await self._fact_entries_for_text(text)
+        if mem_type == "summary" and self._get_config("memory_importance_enabled", True):
+            try:
+                importance = max(1, min(5, int(importance)))
+            except (TypeError, ValueError):
+                importance = 3
+            importance = max(importance, _importance_floor_for_text(text))
         mem_id = str(uuid.uuid4())
         evicted_ids = []
+        try:
+            now = float(timestamp) if timestamp is not None else time.time()
+            if not math.isfinite(now) or now <= 0:
+                now = time.time()
+        except (TypeError, ValueError):
+            now = time.time()
+        brain_on = self._brain_on()
+        salience_on = brain_on and bool(self._get_config("brain_salience_enabled", True))
+        link_on = brain_on and bool(self._get_config("brain_link_enabled", True))
+        try:
+            link_threshold = float(self._get_config("brain_link_threshold", 0.55))
+        except (TypeError, ValueError):
+            link_threshold = 0.55
+        try:
+            link_cap = max(1, int(self._get_config("brain_link_cap", 8)))
+        except (TypeError, ValueError):
+            link_cap = 8
+        try:
+            arousal_v = max(0.0, min(1.0, float(arousal or 0.0)))
+        except (TypeError, ValueError):
+            arousal_v = 0.0
+        try:
+            valence_v = max(-1.0, min(1.0, float(valence or 0.0)))
+        except (TypeError, ValueError):
+            valence_v = 0.0
+        # 杏仁核开关：关闭时强制情绪为 0，完全回退旧行为
+        amygdala_on = brain_on and bool(self._get_config("brain_amygdala_enabled", True))
+        try:
+            amygdala_weight = float(self._get_config("brain_amygdala_weight", 0.2))
+        except (TypeError, ValueError):
+            amygdala_weight = 0.2
+        amygdala_weight = max(0.0, min(0.4, amygdala_weight)) if amygdala_on else 0.0
+        if not amygdala_on:
+            arousal_v = 0.0
+            valence_v = 0.0
+        # 神经调质（慢状态）：压力/亲近影响本次编码的显著度
+        hormone_on = amygdala_on and bool(self._get_config("brain_hormone_enabled", True))
+        hormones = await self._load_hormones(scope_id) if hormone_on else None
+        try:
+            hormone_weight = float(self._get_config("brain_hormone_weight", 0.12))
+        except (TypeError, ValueError):
+            hormone_weight = 0.12
+        hormone_weight = max(0.0, min(0.3, hormone_weight)) if hormone_on else 0.0
         async with self._get_memory_lock(scope_id):
+            if scope_epoch is not None and await self._load_scope_epoch(scope_id) != scope_epoch:
+                logger.info(f"[长期记忆] 总结代际已失效，丢弃写回 (scope={scope_id})")
+                return False
+            memories = await self._load_memories_internal(scope_id)
+            # 海马体式编码：先看新信息与既有记忆有多像（新颖度）——
+            # 同一批向量结果既用于显著性打分，也用于建立联想边（不额外调 embedding）
+            # 编码门控：只和活跃且未归档的记忆比较；近似重复不新增，改为强化旧痕迹。
+            active_memories = [m for m in memories
+                               if isinstance(m, dict) and not m.get("archived")]
+            max_sim = 0.5
+            sims = []
+            if embedding and active_memories:
+                try:
+                    sims = brain.cosine_scores(embedding, active_memories)
+                    if sims:
+                        max_sim = max(0.0, min(1.0, float(sims[0][1])))
+                except Exception:
+                    sims = []
+            if mem_type == "summary" and embedding and sims:
+                try:
+                    gate_thr = float(self._get_config("memory_encoding_gate_threshold", 0.94))
+                except (TypeError, ValueError):
+                    gate_thr = 0.94
+                gate_thr = max(0.85, min(0.99, gate_thr))
+                if max_sim >= gate_thr:
+                    best = sims[0][0]
+                    # 向量相似不等于“同一事实”：猫 vs 两只猫、成都 vs 重庆都可能很高。
+                    # 再加文本序列相似度，只拦截真正的近重复，避免把相关但不同的新事实吞掉。
+                    try:
+                        text_ratio = difflib.SequenceMatcher(
+                            None, str(best.get("text") or ""), str(text or ""),
+                            autojunk=False).ratio()
+                    except Exception:
+                        text_ratio = 0.0
+                    # 0.86 以上视为近重复；数字相同且文本也较像的（如“每周3次/5公里”）
+                    # 也合并，但“喜欢猫/喜欢狗”这种只差一个实体词的不能误杀。
+                    if text_ratio < 0.86:
+                        try:
+                            nums_old = set(re.findall(r"\d+(?:\.\d+)?", str(best.get("text") or "")))
+                            nums_new = set(re.findall(r"\d+(?:\.\d+)?", str(text or "")))
+                        except Exception:
+                            nums_old, nums_new = set(), set()
+                        if not (text_ratio >= 0.55 and nums_old & nums_new):
+                            logger.debug(
+                                f"[长期记忆] 编码门控放行相关但不同的事实 "
+                                f"(sim={max_sim:.2f}, text={text_ratio:.2f}): {text[:40]}"
+                            )
+                            best = None
+                    if best is not None:
+                        best["evidence_count"] = int(best.get("evidence_count") or 1) + 1
+                        best["access_count"] = int(best.get("access_count") or 0) + 1
+                        best["last_access"] = now
+                        try:
+                            best["stability"] = min(
+                                365.0, float(best.get("stability") or 1.0) * 1.05)
+                        except (TypeError, ValueError):
+                            pass
+                        await self._save_memories_internal(scope_id, memories)
+                        logger.info(
+                            f"[长期记忆] 编码门控：近似重复不再新增（sim={max_sim:.2f}，"
+                            f"evidence={best['evidence_count']}）: {text[:50]}"
+                        )
+                        return False
+            salience = (brain.compute_salience(importance, max_sim, arousal_v, amygdala_weight)
+                        if salience_on else brain.importance_norm(importance))
+            if hormones:
+                try:
+                    stress_v = float(hormones.get("stress") or 0.0)
+                    bond_v = float(hormones.get("bond") or 0.0)
+                except (TypeError, ValueError):
+                    stress_v, bond_v = 0.0, 0.0
+                # 压力强化负性高唤醒记忆，亲近强化正性高唤醒记忆
+                hormone_bonus = hormone_weight * (
+                    stress_v * max(0.0, -valence_v) * arousal_v
+                    + bond_v * max(0.0, valence_v) * arousal_v
+                )
+                salience = max(0.0, min(1.0, salience + hormone_bonus))
             mem = {
                 "id": mem_id,
                 "text": text,
                 "type": mem_type,
-                "timestamp": time.time(),
+                "timestamp": now,
                 "embedding": embedding,
+                "facts": fact_entries,
                 "dialog_ids": dialog_ids or [],
                 "importance": importance,
                 "tags": tags or [],
                 "narrative_time": narrative_time or "",
+                "narrative_date": str(narrative_date or "").strip(),
+                "narrative_at": str(narrative_at or "").strip(),
+                "narrative_mode": str(narrative_mode or "").strip(),
+                # ---- v2 类脑字段 ----
+                "schema_version": brain.SCHEMA_VERSION,
+                "salience": round(float(salience), 4),
+                "arousal": round(arousal_v, 4),
+                "valence": round(valence_v, 4),
+                "stability": round(brain.initial_stability(
+                    brain.importance_norm(importance), float(salience), arousal_v), 4),
+                "difficulty": 0.3,
+                "last_access": now,
+                "access_count": 0,
+                "evidence_count": 1,
+                "links": [],
+                "consolidated": mem_type != "episode",
+                "source": source or ("user" if mem_type == "raw" else "summary"),
+                "confidence": 0.9 if mem_type == "raw" else 0.75,
+                "raw_memory": bool(raw_memory or always_inject),
+                "always_inject": bool(always_inject or raw_memory),
+                "entities": list(tags or []),
+                "revisions": [],
             }
             if failed:
                 mem["_embed_failed"] = True
                 asyncio.create_task(self._retry_embed(scope_id, mem["id"]))
-            memories = await self._load_memories_internal(scope_id)
+            # 建联想边（双向）：相似/同实体记忆之间形成可扩散激活的图
+            if link_on and embedding and sims:
+                try:
+                    brain.connect_memory(mem, memories, sims=sims,
+                                         threshold=link_threshold, top_n=3,
+                                         cap=link_cap, now=now)
+                except Exception as e:
+                    logger.debug(f"[长期记忆] 建立联想边失败（忽略）: {e}")
             memories.append(mem)
             # 边界保护：0/负数会让切片语义失效（memories[:-0] 为空、memories[-0:] 为全量），
             # 导致淘汰逻辑静默失效，故强制至少保留 1 条
@@ -1133,6 +2228,15 @@ class CoreMixin:
                     )
             await self._save_memories_internal(scope_id, memories)
 
+        if hormones and (arousal_v > 0.0 or abs(valence_v) > 0.0):
+            try:
+                await self._save_hormones(
+                    scope_id,
+                    brain.update_hormones(hormones, arousal_v, valence_v, now),
+                )
+            except Exception as e:
+                logger.debug(f"[长期记忆] 神经调质更新失败（忽略）: {e}")
+
         # 同步写入 ChromaDB（锁外执行）
         if embedding and not failed and self._get_config("chromadb_enabled", False):
             asyncio.create_task(
@@ -1143,6 +2247,7 @@ class CoreMixin:
         # FIFO 淘汰的记忆同步从 ChromaDB 删除，避免幽灵记忆
         if evicted_ids and self._get_config("chromadb_enabled", False):
             asyncio.create_task(self._chroma_delete_memories(scope_id, evicted_ids))
+        return True
 
     async def _retry_embed(self, scope_id, mem_id):
         async with self._embed_retry_semaphore:

@@ -34,3 +34,13 @@ logs/
 *.db
 *.sqlite3
 *.log
+
+
+# 内部开发/部署资料（不随开源仓库发布）
+PROJECT_LAYOUT.md
+profile_*/
+tools/
+kb_data/
+release/
+docs/雨云上云方法.md
+docs/三项目架构与整合建议.md

@@ -9,6 +9,9 @@ v2.9.0 起，本插件的管理界面已并入 AstrBot Dashboard：
 参考：https://docs.astrbot.app/dev/star/guides/plugin-pages.html
 """
 import asyncio
+import hashlib
+import json
+import math
 import re
 import time
 import uuid
@@ -18,6 +21,10 @@ from astrbot.api import logger
 from astrbot.api.web import error_response, json_response, request
 
 from .affection import compute_level, estimate_score_from_stats
+from .core import _importance_floor_for_text
+from .starmap import avatar_initial, build_star_map
+from .timeutil import normalize_narrative_date, resolve_narrative_date, resolve_narrative_time
+from . import consolidation
 
 
 # 插件名（作为所有 Web 路由的前缀，必须是插件目录名）
@@ -42,6 +49,10 @@ _EXPORT_MAX_SCOPES = 500
 _EXPORT_MAX_MEMORIES = 20000
 # 导入备份时单条记忆文本的长度上限（正常记忆 ≤200 字，留足余量）
 _MAX_IMPORT_TEXT_LEN = 4000
+_MAX_IMPORT_SCOPES = 200
+_MAX_IMPORT_MEMORIES = 5000
+_MAX_IMPORT_PROFILE_LEN = 10000
+_MAX_EMBED_DIM = 8192
 # 重建画像时喂给 LLM 的记忆条数上限（比日常增量的窗口更大）
 _PROFILE_REGEN_ITEMS = 60
 
@@ -54,6 +65,36 @@ def _validate_scope_id(sid: str) -> bool:
 def _route(path: str) -> str:
     """拼接带插件名前缀的注册路由。"""
     return f"/{PLUGIN_NAME}/{path.lstrip('/')}"
+
+
+def _starmap_fingerprint(sid: str, memories) -> str:
+    """星图缓存指纹：只包含会影响布局/文字/重要度/向量的字段。
+
+    刻意不含 salience/stability/access_count（这些会被召回高频改写），
+    否则缓存会一直失效；它们的变化由缓存的 TTL 兜底刷新。
+    """
+    h = hashlib.sha1()
+    h.update(str(sid).encode("utf-8"))
+    for mem in memories or []:
+        if not isinstance(mem, dict) or mem.get("type") != "summary":
+            continue
+        h.update(str(mem.get("id") or "").encode("utf-8"))
+        h.update(str(mem.get("timestamp") or "").encode("utf-8"))
+        h.update(str(mem.get("importance") or "").encode("utf-8"))
+        h.update(str(bool(mem.get("archived"))).encode("utf-8"))
+        h.update(str(mem.get("text") or "").strip().encode("utf-8"))
+        tags = mem.get("tags") or []
+        if isinstance(tags, list):
+            h.update("|".join(str(t) for t in tags).encode("utf-8"))
+        emb = mem.get("embedding")
+        if isinstance(emb, (list, tuple)) and emb:
+            h.update(str(len(emb)).encode("utf-8"))
+            try:
+                for idx in (0, len(emb) // 2, len(emb) - 1):
+                    h.update(f"{float(emb[idx]):.6f}".encode("utf-8"))
+            except (TypeError, ValueError, IndexError):
+                pass
+    return h.hexdigest()
 
 
 class WebMixin:
@@ -74,8 +115,12 @@ class WebMixin:
 
         routes = [
             ("stats", self._api_stats, ["GET"], "记忆统计概览"),
+            ("overview", self._api_overview, ["GET"], "总览页聚合数据"),
             ("scopes", self._api_scopes, ["GET"], "作用域列表"),
+            ("story", self._api_story, ["GET"], "故事时间状态"),
             ("memories", self._api_get_memories, ["GET"], "读取指定作用域的记忆"),
+            ("raw/add", self._api_add_raw_memory, ["POST"], "注入原始记忆（剧情事件，强制注入）"),
+            ("starmap", self._api_starmap, ["GET"], "记忆星图 3D 点云数据"),
             ("buffer", self._api_get_buffer, ["GET"], "读取待总结的对话缓冲区"),
             ("memories/clear", self._api_clear_scope, ["POST"], "清空指定作用域全部数据"),
             ("memory/delete", self._api_delete_memory, ["POST"], "删除单条记忆"),
@@ -84,10 +129,15 @@ class WebMixin:
             ("memory/delete-failed", self._api_delete_failed, ["POST"], "删除嵌入失败的记忆"),
             ("embed/info", self._api_embed_info, ["GET"], "Embedding 诊断信息"),
             ("embed/test", self._api_embed_test, ["POST"], "测试 Embedding 连通性"),
+            ("health", self._api_health, ["GET"], "记忆健康面板"),
+            ("memories/fact-index", self._api_fact_index, ["POST"], "为旧记忆补齐事实级索引"),
+            ("reembed", self._api_reembed, ["POST"], "换 embedding 模型后全量重嵌"),
             ("chroma/reindex", self._api_chroma_reindex, ["POST"], "把已有向量回填到 ChromaDB"),
             ("job/status", self._api_job_status, ["GET"], "后台任务进度"),
             ("memory/update", self._api_update_memory, ["POST"], "编辑单条记忆"),
             ("memories/reorganize", self._api_reorganize, ["POST"], "重整记忆（合并/拆分话题，可回滚）"),
+            ("memories/sleep", self._api_sleep, ["POST"], "睡眠式整理（合并近重复/归档低价值，可恢复）"),
+            ("memories/archive", self._api_archive_memory, ["POST"], "归档/恢复单条记忆"),
             ("memories/restore-backup", self._api_restore_backup, ["POST"], "回滚到重整前的备份"),
             ("memories/migrate", self._api_migrate_memories, ["POST"], "把记忆迁移/复制到另一个作用域"),
             ("export", self._api_export_backup, ["GET"], "导出全部数据备份（JSON）"),
@@ -127,6 +177,13 @@ class WebMixin:
     async def _api_stats(self):
         """总览统计。"""
         try:
+            snap = await self.get_kv_data("ltm_page_overview_snapshot", None)
+            if isinstance(snap, dict) and isinstance(snap.get("payload"), dict):
+                sp = snap["payload"].get("stats")
+                if isinstance(sp, dict):
+                    sp = dict(sp)
+                    sp["username"] = request.username
+                    return json_response(sp)
             scopes = await self._get_all_scopes()
             # 防御：作用域极多时限制统计范围，避免逐个 KV 读取拖慢接口
             if len(scopes) > 500:
@@ -175,9 +232,134 @@ class WebMixin:
             logger.warning(f"[长期记忆] 统计异常: {e}")
             return error_response(_SAFE_ERROR_MSG, status_code=500)
 
+    async def _api_overview(self):
+        """总览页聚合数据：持久快照 + 后台刷新，避免 0.5 核服务器每次重扫全库。"""
+        try:
+            key = "ltm_page_overview_snapshot"
+            snap = await self.get_kv_data(key, None)
+            if isinstance(snap, dict) and isinstance(snap.get("payload"), dict):
+                dirty = bool(getattr(self, "_overview_dirty", False))
+                try:
+                    age = time.time() - float(snap.get("timestamp") or 0)
+                except (TypeError, ValueError):
+                    age = 9999
+                if dirty or age > 30:
+                    self._schedule_overview_refresh()
+                return json_response(snap["payload"])
+            payload = await self._compute_overview_payload(request.username)
+            await self.put_kv_data(key, {"timestamp": time.time(), "payload": payload})
+            self._overview_dirty = False
+            return json_response(payload)
+        except Exception as e:
+            logger.warning(f"[长期记忆] 总览聚合异常: {e}")
+            return error_response(_SAFE_ERROR_MSG, status_code=500)
+
+    def _schedule_overview_refresh(self):
+        task = getattr(self, "_overview_refresh_task", None)
+        if task is not None and not task.done():
+            return
+
+        async def _runner():
+            await asyncio.sleep(0.5)
+            try:
+                payload = await self._compute_overview_payload("")
+                await self.put_kv_data(
+                    "ltm_page_overview_snapshot",
+                    {"timestamp": time.time(), "payload": payload},
+                )
+                self._overview_dirty = False
+            except Exception as e:
+                logger.debug(f"[长期记忆] 总览后台刷新失败: {e}")
+
+        try:
+            self._overview_refresh_task = asyncio.create_task(_runner())
+        except RuntimeError:
+            pass
+
+    async def _compute_overview_payload(self, username: str = ""):
+        from datetime import datetime, timedelta
+
+        scopes = await self._get_all_scopes()
+        today = datetime.now().date()
+        days = [today - timedelta(days=i) for i in range(13, -1, -1)]
+        labels = [d.strftime("%m-%d") for d in days]
+        buckets = {lab: 0 for lab in labels}
+        scope_rows = []
+        total = sc = rc = fc = 0
+        aff_enabled = self._get_config("affection_enabled", False)
+        aff_count = 0
+        for sid in scopes:
+            mems = self._memory_cache.get(sid)
+            if mems is None:
+                mems = await self._load_memories(sid)
+            buf = self._buffer_cache.get(sid)
+            if buf is None:
+                buf = await self._load_buffer(sid)
+            scope_rows.append({
+                "scope_id": sid,
+                "memory_count": len(mems),
+                "summary_count": sum(1 for m in mems if m.get("type") == "summary"),
+                "buffer_count": len(buf),
+            })
+            for m in mems:
+                total += 1
+                if m.get("type") == "summary":
+                    sc += 1
+                elif m.get("type") == "raw":
+                    rc += 1
+                if m.get("_embed_failed"):
+                    fc += 1
+                try:
+                    ts = float(m.get("timestamp") or 0)
+                    if ts:
+                        lab = datetime.fromtimestamp(ts).strftime("%m-%d")
+                        if lab in buckets:
+                            buckets[lab] += 1
+                except (TypeError, ValueError, OSError):
+                    pass
+            if aff_enabled:
+                try:
+                    aff = await self._load_affection(sid)
+                    if aff.get("total_interactions", 0) > 0:
+                        aff_count += 1
+                except Exception:
+                    pass
+        stats = {
+            "total_memories": total,
+            "summary_count": sc,
+            "raw_count": rc,
+            "embed_failed_count": fc,
+            "scope_count": len(scopes),
+            "memory_limit": self._get_config("memory_limit", 500),
+            "keep_raw": self._get_config("keep_raw_messages", False),
+            "embedding_ready": self._get_embedding_provider() is not None,
+            "memory_scope": self._get_config("memory_scope", "user"),
+            "username": username,
+        }
+        if aff_enabled:
+            stats["affection_enabled"] = True
+            stats["affection_tracked_scopes"] = aff_count
+        return {
+            "stats": stats,
+            "scopes": scope_rows,
+            "scope_count": len(scope_rows),
+            "memory_scope": stats["memory_scope"],
+            "trend": [buckets[lab] for lab in labels],
+            "trend_labels": labels,
+        }
+
     async def _api_scopes(self):
         """作用域列表（含记忆/缓冲计数）。"""
         try:
+            snap = await self.get_kv_data("ltm_page_overview_snapshot", None)
+            if isinstance(snap, dict) and isinstance(snap.get("payload"), dict):
+                sp = snap["payload"]
+                if isinstance(sp.get("scopes"), list):
+                    return json_response({
+                        "scopes": sp["scopes"],
+                        "memory_scope": sp.get("memory_scope", ""),
+                        "scope_count": sp.get("scope_count", len(sp["scopes"])),
+                    })
             scopes = await self._get_all_scopes()
             result = []
             for sid in scopes:
@@ -204,6 +386,43 @@ class WebMixin:
             logger.warning(f"[长期记忆] 作用域列表异常: {e}")
             return error_response(_SAFE_ERROR_MSG, status_code=500)
 
+    async def _api_story(self):
+        """查看某个作用域的故事时间状态。"""
+        try:
+            sid = str(request.query.get("scope", "") or "").strip()
+            if not _validate_scope_id(sid):
+                return error_response("scope 参数非法", status_code=400)
+            state = await self._load_story_state(sid)
+            latest = ""
+            time_part = ""
+            try:
+                mems = await self._load_memories(sid)
+                dated = []
+                for m in mems:
+                    nd = str(m.get("narrative_date") or "").strip()
+                    if nd:
+                        dated.append((float(m.get("timestamp") or 0), nd, str(m.get("narrative_time") or "")))
+                if dated:
+                    _, latest, _ = max(dated)
+                    time_part = next(
+                        (str(m.get("narrative_at") or "").split("T", 1)[1]
+                         for m in mems if str(m.get("narrative_at") or "").startswith(latest + "T")),
+                        "",
+                    )
+            except Exception:
+                pass
+            return json_response({
+                "scope": sid,
+                "mode": state.get("mode") or "auto",
+                "date": state.get("date") or "",
+                "time": state.get("time") or "",
+                "latest_date": latest,
+                "latest_time": time_part,
+            })
+        except Exception as e:
+            logger.warning(f"[长期记忆] 故事时间查询失败: {e}")
+            return error_response(_SAFE_ERROR_MSG, status_code=500)
+
     async def _api_get_memories(self):
         """读取指定作用域的记忆列表（按时间倒序）。"""
         try:
@@ -211,6 +430,14 @@ class WebMixin:
             if err:
                 return err
             mems = await self._load_memories(sid)
+            def _narrative_date(m):
+                stored = str(m.get("narrative_date") or "").strip()
+                if stored:
+                    return stored
+                # 兼容 2.9.17 等旧记忆：只有 narrative_time，没有绝对日期
+                return resolve_narrative_date(
+                    m.get("narrative_time", ""), m.get("timestamp") or time.time())
+
             items = [{
                 "id": m.get("id"),
                 "text": m.get("text"),
@@ -219,11 +446,39 @@ class WebMixin:
                 "_embed_failed": m.get("_embed_failed", False),
                 "importance": m.get("importance", 3),
                 "tags": m.get("tags", []),
+                "narrative_time": m.get("narrative_time", "") or "",
+                "narrative_date": _narrative_date(m),
+                "narrative_at": m.get("narrative_at", "") or "",
+                "narrative_mode": m.get("narrative_mode", "") or "",
+                "raw_memory": bool(m.get("raw_memory")),
+                "always_inject": bool(m.get("always_inject")),
+                "archived": bool(m.get("archived")),
+                "evidence_count": int(m.get("evidence_count") or 1),
             } for m in mems]
             items.sort(key=lambda x: x.get("timestamp") or 0, reverse=True)
             # 附带"是否存在重整备份"，供页面显示回滚入口
-            backup = await self.get_kv_data(self._KV_MEMORIES_BACKUP_PREFIX + sid, None)
-            has_backup = isinstance(backup, dict) and isinstance(backup.get("memories"), list)
+            # 只读轻量元数据；完整备份含 embedding（2~3MB），不能每次列表都解码+deepcopy
+            # 旧备份没有元数据时按旧逻辑读一次并补写元数据，之后即走快路径
+            meta_key = getattr(self, "_KV_MEMORIES_BACKUP_META_PREFIX", "ltm_memories_backup_meta_") + sid
+            backup_meta = await self.get_kv_data(meta_key, None)
+            if isinstance(backup_meta, dict):
+                has_backup = True
+                backup_time = float(backup_meta.get("timestamp") or 0)
+            else:
+                backup = await self.get_kv_data(
+                    getattr(self, "_KV_MEMORIES_BACKUP_PREFIX", "ltm_memories_backup_") + sid, None
+                )
+                has_backup = isinstance(backup, dict) and isinstance(backup.get("memories"), list)
+                backup_time = float(backup.get("timestamp") or 0) if has_backup else 0
+                if has_backup:
+                    try:
+                        await self.put_kv_data(meta_key, {
+                            "timestamp": backup_time,
+                            "count": len(backup.get("memories") or []),
+                            "reason": str(backup.get("reason") or ""),
+                        })
+                    except Exception:
+                        pass
             try:
                 pending = await self.get_kv_data(self._KV_REORG_PENDING_PREFIX + sid, None)
                 pending_texts = (pending or {}).get("texts") if isinstance(pending, dict) else None
@@ -234,11 +489,51 @@ class WebMixin:
                 "memories": items,
                 "scope_id": sid,
                 "has_backup": has_backup,
-                "backup_time": (backup or {}).get("timestamp", 0) if has_backup else 0,
+                "backup_time": backup_time,
                 "reorg_pending": reorg_pending,
+                "hormones": await self._load_hormones(sid),
+                "sleep": await self._load_sleep_report(sid),
+                "archived_count": sum(1 for m in mems if m.get("archived")),
             })
         except Exception as e:
             logger.warning(f"[长期记忆] 获取记忆异常: {e}")
+            return error_response(_SAFE_ERROR_MSG, status_code=500)
+
+    async def _api_starmap(self):
+        """记忆星图：把当前作用域的总结记忆布局成 3D 点云。
+
+        布局里的 PCA 在 500 条 × 1024 维时约 400ms，所以：
+        - 按 scope + 记忆指纹缓存，记忆没变就直接返回上次结果
+        - 放到线程里跑，避免阻塞事件循环
+        """
+        try:
+            sid, err = self._resolve_scope()
+            if err:
+                return err
+            mems = await self._load_memories(sid)
+            now = time.time()
+            fingerprint = _starmap_fingerprint(sid, mems)
+            cache = getattr(self, "_starmap_cache", None)
+            if cache is None:
+                cache = {}
+                self._starmap_cache = cache
+            hit = cache.get(sid)
+            if hit and hit[0] == fingerprint and now - hit[1] < 120:
+                return json_response(hit[2])
+
+            if hasattr(asyncio, "to_thread"):
+                data = await asyncio.to_thread(build_star_map, mems, now)
+            else:  # Python < 3.9 兜底
+                data = build_star_map(mems, now=now)
+            data["scope_id"] = sid
+            data["avatar"] = avatar_initial(sid)
+            cache[sid] = (fingerprint, now, data)
+            if len(cache) > 8:
+                oldest = min(cache, key=lambda k: cache[k][1])
+                cache.pop(oldest, None)
+            return json_response(data)
+        except Exception as e:
+            logger.warning(f"[长期记忆] 星图数据异常: {e}")
             return error_response(_SAFE_ERROR_MSG, status_code=500)
 
     async def _api_get_buffer(self):
@@ -409,7 +704,7 @@ class WebMixin:
         "memory_eviction_strategy", "summary_topic_boundary_enabled",
         "retrieve_diversity_lambda",
         "context_window_tokens", "chromadb_enabled", "enable_rerank",
-        "memory_scope", "summary_trigger_rounds", "summary_interval_seconds",
+        "memory_scope", "memory_person", "summary_trigger_rounds", "summary_interval_seconds",
         "min_summary_rounds", "keep_raw_messages",
         "embedding_provider_id", "rerank_provider_id",
         "summary_prompt_template", "memory_inject_position",
@@ -424,7 +719,21 @@ class WebMixin:
         "affection_level_thresholds",
         "memory_decay_enabled", "memory_decay_lambda",
         "memory_importance_enabled", "memory_importance_weight",
-        "memory_conflict_detection_enabled", "persona_drift_enabled",
+        "memory_conflict_detection_enabled", "memory_conflict_similarity_threshold",
+        "persona_drift_enabled",
+        # ---- 类脑记忆（v2.10.0） ----
+        "brain_enabled", "brain_forgetting_model", "brain_access_boost",
+        "brain_access_flush_seconds", "brain_salience_enabled",
+        "brain_amygdala_enabled", "brain_amygdala_weight",
+        "brain_hormone_enabled", "brain_hormone_weight",
+        "brain_hormone_stress_half_life_hours", "brain_hormone_bond_half_life_hours",
+        "brain_sleep_enabled", "brain_sleep_interval_hours",
+        "brain_sleep_duplicate_threshold", "brain_sleep_archive_days",
+        "brain_sleep_protect_importance",
+        "brain_link_enabled", "brain_link_threshold", "brain_link_cap",
+        "brain_spread_enabled", "brain_spread_hops", "brain_spread_decay",
+        "brain_assoc_boost", "brain_wm_enabled", "brain_wm_capacity",
+        "brain_wm_tau_minutes",
     }
     _INT_KEYS = {
         "memory_limit", "retrieve_top_k", "context_window_tokens",
@@ -433,18 +742,32 @@ class WebMixin:
         "llm_timeout_seconds", "llm_max_retries",
         "profile_max_chars", "profile_update_interval_hours", "min_profile_summaries",
         "affection_eval_cooldown_seconds", "affection_rule_eval_rounds",
+        "brain_access_flush_seconds", "brain_link_cap", "brain_spread_hops",
+        "brain_wm_capacity", "brain_wm_tau_minutes",
+        "brain_sleep_archive_days", "brain_sleep_protect_importance",
     }
     _FLOAT_KEYS = {
         "similarity_threshold", "retrieve_diversity_lambda",
         "affection_ema_alpha", "affection_daily_cap",
         "affection_difficulty_divisor", "memory_importance_weight",
         "memory_decay_lambda",
+        "memory_conflict_similarity_threshold",
+        "brain_access_boost", "brain_link_threshold", "brain_spread_decay",
+        "brain_assoc_boost", "brain_amygdala_weight",
+        "brain_hormone_weight", "brain_hormone_stress_half_life_hours",
+        "brain_hormone_bond_half_life_hours",
+        "brain_sleep_interval_hours", "brain_sleep_duplicate_threshold",
     }
     _BOOL_KEYS = {
         "enable_rerank", "keep_raw_messages", "profile_enabled", "affection_enabled",
         "chromadb_enabled", "memory_decay_enabled", "memory_importance_enabled",
-        "memory_conflict_detection_enabled", "persona_drift_enabled",
+        "memory_conflict_detection_enabled",
+        "persona_drift_enabled",
         "summary_topic_boundary_enabled",
+        "brain_enabled", "brain_salience_enabled", "brain_link_enabled",
+        "brain_spread_enabled", "brain_wm_enabled",
+        "brain_amygdala_enabled", "brain_hormone_enabled",
+        "brain_sleep_enabled",
     }
     _PROMPT_TEMPLATE_KEYS = {
         "summary_prompt_template", "profile_prompt_template",
@@ -453,7 +776,7 @@ class WebMixin:
     _INJECT_POSITIONS = ("system_prompt", "extra_user_content")
 
     _CONFIG_KEYS = [
-        "memory_scope", "memory_limit", "retrieve_top_k", "similarity_threshold",
+        "memory_scope", "memory_person", "memory_limit", "retrieve_top_k", "similarity_threshold",
         "memory_eviction_strategy", "summary_topic_boundary_enabled",
         "retrieve_diversity_lambda",
         "context_window_tokens", "chromadb_enabled",
@@ -473,6 +796,20 @@ class WebMixin:
         "memory_decay_enabled", "memory_decay_lambda",
         "memory_importance_enabled", "memory_importance_weight",
         "memory_conflict_detection_enabled",
+        "memory_conflict_similarity_threshold",
+        # ---- 类脑记忆（v2.10.0） ----
+        "brain_enabled", "brain_forgetting_model", "brain_access_boost",
+        "brain_access_flush_seconds", "brain_salience_enabled",
+        "brain_amygdala_enabled", "brain_amygdala_weight",
+        "brain_hormone_enabled", "brain_hormone_weight",
+        "brain_hormone_stress_half_life_hours", "brain_hormone_bond_half_life_hours",
+        "brain_sleep_enabled", "brain_sleep_interval_hours",
+        "brain_sleep_duplicate_threshold", "brain_sleep_archive_days",
+        "brain_sleep_protect_importance",
+        "brain_link_enabled", "brain_link_threshold", "brain_link_cap",
+        "brain_spread_enabled", "brain_spread_hops", "brain_spread_decay",
+        "brain_assoc_boost", "brain_wm_enabled", "brain_wm_capacity",
+        "brain_wm_tau_minutes",
     ]
 
     async def _api_get_config(self):
@@ -531,6 +868,12 @@ class WebMixin:
                         continue
                 if k == "memory_eviction_strategy" and v not in ("importance", "fifo"):
                     logger.warning(f"[长期记忆] 拒绝非法淘汰策略: {v}")
+                    continue
+                if k == "brain_forgetting_model" and v not in ("fsrs", "exp"):
+                    logger.warning(f"[长期记忆] 拒绝非法遗忘模型: {v}")
+                    continue
+                if k == "memory_person" and v not in ("third", "first_third", "first_second"):
+                    logger.warning(f"[长期记忆] 拒绝非法 memory_person: {v}")
                     continue
                 if k == "memory_scope" and v not in ("user", "group_user", "user_bot", "conversation"):
                     logger.warning(f"[长期记忆] 拒绝非法 memory_scope: {v}")
@@ -665,6 +1008,7 @@ class WebMixin:
             sid = str(data.get("scope", "") or "").strip()
             if not _validate_scope_id(sid):
                 return error_response("scope 参数非法", status_code=400)
+            await self._bump_scope_epoch(sid)
             async with self._get_buffer_lock(sid):
                 await self._save_buffer_internal(sid, [])
             # 清空前自动快照，避免误操作导致永久丢失
@@ -680,14 +1024,21 @@ class WebMixin:
                 aff_cache.pop(sid, None)
             await self.delete_kv_data(self._KV_AFFECTION_PREFIX + sid)
             await self.delete_kv_data(self._KV_AFFECTION_DAILY_PREFIX + sid)
+            await self.delete_kv_data(self._KV_HORMONE_PREFIX + sid)
+            await self.delete_kv_data(self._KV_SLEEP_LAST_PREFIX + sid)
+            await self.delete_kv_data(self._KV_SLEEP_REPORT_PREFIX + sid)
             await self.delete_kv_data(self._KV_CONFIRM_PREFIX + sid)
             await self.delete_kv_data(self._KV_PENDING_PERSONA + sid)
+            await self._clear_story_state(sid)
             await self._save_last_summary_time(sid, 0.0)
             await self._save_profile_last_update(sid, 0.0)
             await self._save_profile_anchor(sid, 0.0)
             self._memory_cache.pop(sid, None)
             self._buffer_cache.pop(sid, None)
             self._profile_cache.pop(sid, None)
+            hc = getattr(self, "_hormone_cache", None)
+            if hc is not None:
+                hc.pop(sid, None)
             rc = getattr(self, "_retrieval_cache", None)
             if rc:
                 rc.clear()
@@ -879,6 +1230,8 @@ class WebMixin:
     async def _api_embed_test(self):
         """对 Embedding Provider 发一次真实探针请求，返回维度与耗时。"""
         try:
+            # 探针要测试当前配置，而不是复用一个可能来自旧模型的实例
+            self._invalidate_embedding_provider()
             p = self._get_embedding_provider()
             if p is None:
                 return error_response(
@@ -903,6 +1256,284 @@ class WebMixin:
         except Exception as e:
             logger.warning(f"[长期记忆] Embedding 连通性测试异常: {e}")
             return error_response(_SAFE_ERROR_MSG, status_code=500)
+
+    async def _api_health(self):
+        """记忆健康指标：向量覆盖、重复、超长、归档、可整理候选。"""
+        try:
+            sid, err = self._resolve_scope()
+            if err:
+                return err
+            mems = await self._load_memories(sid)
+            buf = await self._load_buffer(sid)
+            summary = [m for m in mems if m.get("type") == "summary"]
+            raw = [m for m in mems if m.get("type") == "raw"]
+            archived = [m for m in mems if m.get("archived")]
+            missing = [m for m in mems if not m.get("embedding")]
+            failed = [m for m in mems if m.get("_embed_failed")]
+            with_facts = [m for m in mems
+                          if isinstance(m.get("facts"), list) and m.get("facts")]
+            lengths = [len(str(m.get("text") or "")) for m in mems]
+            dims = {}
+            for m in mems:
+                emb = m.get("embedding")
+                if isinstance(emb, (list, tuple)) and emb:
+                    dims[len(emb)] = dims.get(len(emb), 0) + 1
+            try:
+                dup_thr = float(self._get_config("brain_sleep_duplicate_threshold", 0.94))
+            except (TypeError, ValueError):
+                dup_thr = 0.94
+            try:
+                archive_days = int(self._get_config("brain_sleep_archive_days", 120))
+            except (TypeError, ValueError):
+                archive_days = 120
+            try:
+                protect_imp = int(self._get_config("brain_sleep_protect_importance", 4))
+            except (TypeError, ValueError):
+                protect_imp = 4
+            try:
+                dup_clusters = len(consolidation.cluster_duplicates(mems, dup_thr))
+            except Exception:
+                dup_clusters = 0
+            try:
+                archivable = len(consolidation.archive_candidates(
+                    mems, time.time(), archive_days, protect_imp))
+            except Exception:
+                archivable = 0
+            timestamps = [float(m.get("timestamp") or 0) for m in mems if m.get("timestamp")]
+            last = await self._load_last_summary_time(sid)
+            sleep = await self._load_sleep_report(sid)
+            total = len(mems)
+            issues = []
+            if missing:
+                issues.append(f"{len(missing)} 条记忆缺向量，无法参与语义检索")
+            if failed:
+                issues.append(f"{len(failed)} 条记忆嵌入失败")
+            if dup_clusters:
+                issues.append(f"{dup_clusters} 组近重复记忆，可运行睡眠整理")
+            if lengths and max(lengths) > 200:
+                issues.append(f"最长记忆 {max(lengths)} 字，可能被注入截断")
+            if archived:
+                issues.append(f"{len(archived)} 条已归档（不参与检索，可恢复）")
+            score = 100.0
+            if total:
+                score -= min(35.0, 35.0 * len(missing) / total)
+                score -= min(20.0, 20.0 * len(failed) / total)
+                score -= min(15.0, 5.0 * dup_clusters)
+                if lengths and max(lengths) > 200:
+                    score -= 10.0
+                score -= min(10.0, 10.0 * len(archived) / total)
+            score = max(0, min(100, int(round(score))))
+            return json_response({
+                "scope_id": sid,
+                "health": {
+                    "score": score,
+                    "total": total,
+                    "summary": len(summary),
+                    "raw": len(raw),
+                    "active": total - len(archived),
+                    "archived": len(archived),
+                    "with_embedding": total - len(missing),
+                    "missing_embedding": len(missing),
+                    "embed_failed": len(failed),
+                    "with_facts": len(with_facts),
+                    "dims": dims,
+                    "avg_length": int(sum(lengths) / len(lengths)) if lengths else 0,
+                    "max_length": max(lengths) if lengths else 0,
+                    "duplicate_clusters": dup_clusters,
+                    "archivable": archivable,
+                    "oldest": min(timestamps) if timestamps else 0,
+                    "newest": max(timestamps) if timestamps else 0,
+                    "buffer_count": len(buf),
+                    "last_summary": last,
+                    "sleep": sleep if isinstance(sleep, dict) else {},
+                    "issues": issues,
+                },
+            })
+        except Exception as e:
+            logger.warning(f"[长期记忆] 健康检查异常: {e}")
+            return error_response(_SAFE_ERROR_MSG, status_code=500)
+
+    async def _api_fact_index(self):
+        """后台补齐事实索引；立即返回，进度用 job/status 查询。"""
+        try:
+            data = await self._read_json()
+            sid = str(data.get("scope", "") or "").strip()
+            if sid and not _validate_scope_id(sid):
+                return error_response("scope 参数非法", status_code=400)
+            scopes = [sid] if sid else await self._get_all_scopes()
+            scopes = [x for x in scopes if x and _validate_scope_id(x)]
+            job = self._job("facts")
+            if job.get("running"):
+                return error_response("已有事实索引任务正在运行", status_code=409)
+            counts = {}
+            total = 0
+            for s in scopes:
+                try:
+                    counts[s] = len(await self._load_memories(s))
+                    total += counts[s]
+                except Exception:
+                    counts[s] = 0
+            if total <= 0:
+                return json_response({"started": False, "total": 0, "msg": "没有需要处理的记忆"})
+            job.update({
+                "running": True, "scope": sid or "*", "total": total, "done": 0,
+                "ok": 0, "failed": 0, "error": "", "message": "正在补齐事实索引…",
+                "started_at": time.time(), "finished_at": 0.0,
+            })
+            job["task"] = asyncio.create_task(self._run_fact_index(scopes, counts, job))
+            return json_response({"started": True, "total": total, "scopes": len(scopes)})
+        except Exception as e:
+            logger.warning(f"[长期记忆] 启动事实索引异常: {e}")
+            return error_response(_SAFE_ERROR_MSG, status_code=500)
+
+    async def _run_fact_index(self, scopes: list, counts: dict, job: dict):
+        try:
+            for s in scopes:
+                st = await self._index_fact_memories(s)
+                job["ok"] += int(st.get("indexed") or 0)
+                job["failed"] += int(st.get("errors") or 0)
+                job["done"] += int(counts.get(s) or 0)
+                job["message"] = f"正在补齐事实索引：{job['done']} / {job['total']}"
+                await asyncio.sleep(0.05)
+            job["message"] = f"事实索引完成：新增 {job['ok']} / 失败 {job['failed']}"
+            logger.info(
+                f"[长期记忆] 事实索引补齐：{job['ok']} 条记忆 / {len(scopes)} 个作用域"
+            )
+        except Exception:
+            job["error"] = "事实索引过程中出现异常，详见 AstrBot 日志"
+            logger.warning(f"[长期记忆] 事实索引异常: {traceback.format_exc()}")
+        finally:
+            job["running"] = False
+            job["finished_at"] = time.time()
+
+    async def _api_reembed(self):
+        """换 embedding 模型后，对当前/全部作用域的所有记忆重新生成向量。"""
+        try:
+            # 必须在取 Provider 前失效缓存：否则换模型后仍可能复用旧客户端/旧模型
+            self._invalidate_embedding_provider()
+            p = self._get_embedding_provider()
+            if p is None:
+                return error_response("未找到可用的 Embedding Provider", status_code=503)
+            job = self._job("reembed")
+            if job.get("running"):
+                return error_response("已有全量重嵌任务正在运行", status_code=409)
+            data = await self._read_json()
+            sid = str(data.get("scope", "") or "").strip()
+            if sid and not _validate_scope_id(sid):
+                return error_response("scope 参数非法", status_code=400)
+            scopes = [sid] if sid else await self._get_all_scopes()
+            scopes = [s for s in scopes if s and _validate_scope_id(s)]
+            pending = 0
+            for s in scopes:
+                try:
+                    mems = await self._load_memories(s)
+                except Exception:
+                    continue
+                pending += sum(1 for m in mems if str(m.get("text") or "").strip())
+            if pending == 0:
+                return json_response({"started": False, "total": 0,
+                                      "msg": "没有需要重嵌的记忆"})
+            job.update({
+                "running": True, "scope": sid or "*", "total": pending, "done": 0,
+                "ok": 0, "failed": 0, "error": "", "message": "正在备份并准备重嵌…",
+                "started_at": time.time(), "finished_at": 0.0,
+            })
+            job["task"] = asyncio.create_task(self._run_reembed(scopes, job))
+            return json_response({"started": True, "total": pending})
+        except Exception as e:
+            logger.warning(f"[长期记忆] 启动全量重嵌异常: {e}")
+            return error_response(_SAFE_ERROR_MSG, status_code=500)
+
+    async def _run_reembed(self, scopes: list, job: dict):
+        try:
+            for sid in scopes:
+                try:
+                    await self._backup_memories_snapshot(sid, "换 embedding 模型前自动备份")
+                except Exception as e:
+                    logger.warning(f"[长期记忆] 重嵌前备份失败（继续）: {sid}: {e}")
+            # 换模型后旧 embedding 缓存必须失效
+            ec = getattr(self, "_embed_cache", None)
+            if isinstance(ec, dict):
+                ec.clear()
+            pending = []
+            for sid in scopes:
+                try:
+                    mems = await self._load_memories(sid)
+                except Exception:
+                    continue
+                for m in mems:
+                    text = str(m.get("text") or "").strip()
+                    if text and m.get("id"):
+                        pending.append((sid, m.get("id"), text))
+            job["total"] = len(pending)
+            chunk_size = 8
+            vecs_by_scope = {}
+            for i in range(0, len(pending), chunk_size):
+                chunk = pending[i:i + chunk_size]
+                try:
+                    vecs = await self._embed_texts([c[2] for c in chunk], max_retries=1)
+                except Exception as e:
+                    vecs = []
+                    logger.warning(f"[长期记忆] 全量重嵌批次失败: {e}")
+                for (sid, mid, _text), vec in zip(chunk, vecs):
+                    if vec is not None:
+                        vecs_by_scope.setdefault(sid, {})[str(mid)] = self._normalize_vector(vec)
+                job["done"] = min(len(pending), i + len(chunk))
+                job["message"] = f"正在重嵌 {job['done']} / {job['total']}"
+                await asyncio.sleep(0)
+
+            # 每个作用域只写一次 KV，避免每 8 条就序列化整库导致事件循环卡顿。
+            updated_total = 0
+            updated_scopes = []
+            for sid, vmap in vecs_by_scope.items():
+                try:
+                    updated = 0
+                    async with self._get_memory_lock(sid):
+                        mems = await self._load_memories_internal(sid)
+                        index = {str(m.get("id")): m for m in mems if isinstance(m, dict)}
+                        for mid, vec in vmap.items():
+                            m = index.get(mid)
+                            if m is not None:
+                                m["embedding"] = vec
+                                m.pop("_embed_failed", None)
+                                # 旧模型事实向量不能留在新模型空间
+                                m.pop("facts", None)
+                                updated += 1
+                        if updated:
+                            await self._save_memories_internal(sid, mems)
+                    if updated:
+                        updated_total += updated
+                        updated_scopes.append(sid)
+                except Exception as e:
+                    logger.warning(f"[长期记忆] 重嵌写回失败 {sid}: {e}")
+            job["ok"] = updated_total
+            job["failed"] = max(0, len(pending) - updated_total)
+
+            # 事实索引也必须用新模型重建，否则会混用旧向量。
+            for sid in updated_scopes:
+                try:
+                    st = await self._index_fact_memories(sid)
+                    job["message"] = (
+                        f"重嵌完成，正在重建事实索引：{st.get('indexed', 0)} 条"
+                    )
+                except Exception as e:
+                    logger.warning(f"[长期记忆] 重嵌后事实索引失败 {sid}: {e}")
+
+            if self._get_config("chromadb_enabled", False):
+                for sid in scopes:
+                    try:
+                        mems = await self._load_memories(sid)
+                        await self._chroma_rebuild_scope(sid, mems)
+                    except Exception as e:
+                        logger.warning(f"[长期记忆] 重嵌后 Chroma 重建失败 {sid}: {e}")
+            job["message"] = f"重嵌完成：成功 {job['ok']} / 失败 {job['failed']}"
+        except Exception:
+            job["error"] = "全量重嵌过程中出现异常，详见 AstrBot 日志"
+            logger.warning(f"[长期记忆] 全量重嵌异常: {traceback.format_exc()}")
+        finally:
+            job["running"] = False
+            job["finished_at"] = time.time()
+            logger.info(f"[长期记忆] 全量重嵌结束：{job.get('ok', 0)} 成功 / {job.get('failed', 0)} 失败")
 
     async def _api_retry_all(self):
         """一键补嵌：启动后台任务，立即返回；进度用 embed/status 查询。"""
@@ -971,6 +1602,217 @@ class WebMixin:
             return error_response(_SAFE_ERROR_MSG, status_code=500)
 
     # ======================== 旧数据调整（编辑 / 重建画像 / 重整记忆） ========================
+    @staticmethod
+    def _fallback_split_raw_text(text: str, max_items: int = 20) -> list:
+        """LLM 不可用时，长段落至少按句号/换行拆成可独立检索的原始事件。"""
+        raw = str(text or "").strip()
+        if not raw:
+            return []
+        parts = re.split(r"(?<=[。！？!?；;\n])", raw)
+        chunks = [p.strip() for p in parts if p and p.strip()]
+        if len(chunks) <= 1:
+            return [raw]
+        if len(chunks) > max_items:
+            tail = "".join(chunks[max_items - 1:]).strip()
+            chunks = chunks[:max_items - 1] + ([tail] if tail else [])
+        return chunks
+
+    def _parse_split_output(self, out: str, original: str) -> list:
+        """解析 LLM 的 JSON 字符串数组；兼容 memories/items 对象与代码块。"""
+        s = str(out or "").strip()
+        s = re.sub(r"^```(?:json|markdown|text)?\s*", "", s, flags=re.I)
+        s = re.sub(r"\s*```$", "", s).strip()
+        if not s or s.startswith(("抱歉", "我无法", "作为AI", "作为一个")):
+            return []
+        candidates = []
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, dict):
+                parsed = parsed.get("memories") or parsed.get("items") or parsed.get("events")
+            if isinstance(parsed, list):
+                candidates = parsed
+        except Exception:
+            start, end = s.find("["), s.rfind("]")
+            if start >= 0 and end > start:
+                try:
+                    parsed = json.loads(s[start:end + 1])
+                    if isinstance(parsed, list):
+                        candidates = parsed
+                except Exception:
+                    pass
+            if not candidates:
+                # 模型没按 JSON 输出：如果只有一段，至少当润色结果保存
+                return [s] if 4 <= len(s) <= 2000 else []
+        pieces = []
+        for item in candidates:
+            if isinstance(item, dict):
+                item = item.get("text") or item.get("summary") or item.get("content") or ""
+            item = str(item or "").strip().strip('"').strip("'").strip()
+            if not item or len(item) < 2 or len(item) > 2000:
+                continue
+            if item not in pieces:
+                pieces.append(item)
+            if len(pieces) >= 20:
+                break
+        return pieces
+
+    async def _polish_and_split_raw_text(self, text: str, scope_id: str) -> list:
+        """可选：用当前 LLM 润色并把长段落拆成多条自包含原始事件；失败返回 []。"""
+        try:
+            provider_id = await self._get_llm_provider_id(scope_id)
+            if not provider_id:
+                return []
+            prompt = (
+                "你是剧情记忆编辑。下面是一大段「原始记忆」，请同时完成：\n"
+                "A. 润色表达，使其自然、清晰、可直接作为角色当前剧情背景；\n"
+                "B. 按事件拆分成多条独立的、自包含的记忆。\n"
+                "硬性要求：\n"
+                "1. 只改写和拆分，不新增任何事件、人物、时间、地点、因果、心理活动或评价；\n"
+                "2. 保留原文全部事实、数字、专名、约定、细节和叙述视角，每条细节至少进入一条；\n"
+                "3. 同一事件的连续动作可合并；不同时间/地点/事件拆开；每条不依赖其他条目也能读懂；\n"
+                "4. 每条尽量 15–120 字，最多 20 条；如果原文本来就是单一事件，就输出 1 条；\n"
+                "5. 不要写分析、标题、编号、Markdown；只输出 JSON 字符串数组，例如 "
+                '["事件一……","事件二……"]。\n\n'
+                "原始记忆：\n" + str(text or "").strip()
+            )
+            try:
+                timeout = min(90.0, max(10.0, float(self._get_config("llm_timeout_seconds", 60))))
+            except (TypeError, ValueError):
+                timeout = 60.0
+            resp = await asyncio.wait_for(
+                self.context.llm_generate(chat_provider_id=provider_id, prompt=prompt),
+                timeout=timeout,
+            )
+            out = str(getattr(resp, "completion_text", "") or "").strip()
+            return self._parse_split_output(out, text)
+        except Exception as e:
+            logger.debug(f"[长期记忆] 原始记忆润色/拆分失败（回退原文拆分）: {e}")
+            return []
+
+    async def _api_add_raw_memory(self):
+        """向指定作用域注入「原始记忆」（剧情线已发生的事件）。
+
+        与 keep_raw_messages 的原始流水不同：这些条目会被嵌入、持久化，并在
+        下一轮对话中无条件注入（不受上下文窗口 75% 门槛与相似度阈值限制）。
+        """
+        try:
+            data = await self._read_json()
+            sid = str(data.get("scope", "") or "").strip()
+            if not _validate_scope_id(sid):
+                return error_response("scope 参数非法", status_code=400)
+            raw_items = data.get("items")
+            if raw_items is None:
+                raw_items = [{"text": data.get("text", "")}]
+            if isinstance(raw_items, str):
+                raw_items = [{"text": raw_items}]
+            if not isinstance(raw_items, list) or not raw_items:
+                return error_response("items 不能为空", status_code=400)
+            if len(raw_items) > 100:
+                return error_response("一次最多注入 100 条原始记忆", status_code=400)
+
+            default_imp = data.get("importance", 4)
+            tags = data.get("tags", [])
+            if isinstance(tags, str):
+                tags = [x.strip() for x in re.split(r"[,，]", tags) if x.strip()]
+            if not isinstance(tags, list):
+                tags = []
+            tags = [str(x).strip()[:40] for x in tags if str(x).strip()][:20]
+            default_nt = str(data.get("narrative_time", "") or "").strip()
+            default_nd = normalize_narrative_date(data.get("narrative_date", ""))
+            default_ts = data.get("timestamp")
+            base_ts = None
+            if default_ts is not None:
+                try:
+                    base_ts = float(default_ts)
+                except (TypeError, ValueError):
+                    return error_response("timestamp 必须是秒级数字", status_code=400)
+            now = time.time()
+            added_ids = []
+            embed_failed = 0
+            do_polish = bool(data.get("polish") or data.get("use_llm"))
+            polished = 0
+            polish_failed = 0
+            split_items = 0
+            fallback_pieces = 0
+            for i, raw in enumerate(raw_items):
+                if isinstance(raw, str):
+                    raw = {"text": raw}
+                if not isinstance(raw, dict):
+                    continue
+                text = str(raw.get("text", "") or "").strip()
+                if not text:
+                    continue
+                if len(text) > 2000:
+                    return error_response("单条原始记忆不能超过 2000 字符", status_code=400)
+                if do_polish:
+                    pieces = await self._polish_and_split_raw_text(text, sid)
+                    if pieces:
+                        polished += 1
+                        split_items += len(pieces)
+                    else:
+                        polish_failed += 1
+                        pieces = self._fallback_split_raw_text(text)
+                        fallback_pieces += len(pieces)
+                else:
+                    pieces = [text]
+                try:
+                    imp = max(1, min(5, int(raw.get("importance", default_imp))))
+                except (TypeError, ValueError):
+                    imp = 4
+                item_tags = raw.get("tags", tags)
+                if isinstance(item_tags, str):
+                    item_tags = [x.strip() for x in re.split(r"[,，]", item_tags) if x.strip()]
+                if not isinstance(item_tags, list):
+                    item_tags = []
+                item_tags = [str(x).strip()[:40] for x in item_tags if str(x).strip()][:20]
+                nt = str(raw.get("narrative_time", default_nt) or "").strip()
+                nd = normalize_narrative_date(raw.get("narrative_date", default_nd))
+                ts = raw.get("timestamp")
+                if ts is None and base_ts is not None:
+                    ts = base_ts + i * 0.001
+                if ts is None:
+                    ts = now + i * 0.001
+                try:
+                    ts = float(ts)
+                except (TypeError, ValueError):
+                    ts = now + i * 0.001
+                if not nd and nt:
+                    nd = resolve_narrative_date(nt, ts)
+                tod = resolve_narrative_time(nt)
+                narrative_at = f"{nd}T{tod}" if (nd and tod) else nd
+                for j, piece in enumerate(pieces):
+                    piece = str(piece or "").strip()
+                    if not piece:
+                        continue
+                    if len(piece) > 2000:
+                        piece = piece[:2000]
+                    piece_ts = ts + j * 0.001
+                    await self._add_memory(
+                        sid, piece, "raw", [],
+                        importance=imp, tags=item_tags,
+                        narrative_time=nt, narrative_date=nd, narrative_at=narrative_at,
+                        source="manual_raw", force_embed=True,
+                        raw_memory=True, always_inject=True, timestamp=piece_ts,
+                    )
+                    mems = self._memory_cache.get(sid) or []
+                    target = next((m for m in reversed(mems) if m.get("text") == piece), None)
+                    if target:
+                        added_ids.append(target.get("id"))
+                        if target.get("_embed_failed"):
+                            embed_failed += 1
+            if not added_ids:
+                return error_response("没有有效的原始记忆文本", status_code=400)
+            return json_response({
+                "success": True, "scope": sid,
+                "added": len(added_ids), "ids": added_ids,
+                "embed_failed": embed_failed,
+                "polished": polished, "polish_failed": polish_failed,
+                "split_items": split_items, "fallback_pieces": fallback_pieces,
+            })
+        except Exception as e:
+            logger.warning(f"[长期记忆] 添加原始记忆异常: {e}")
+            return error_response(_SAFE_ERROR_MSG, status_code=500)
+
     async def _api_update_memory(self):
         """编辑单条记忆（文本 / 重要性）；文本变化时重新生成向量。"""
         try:
@@ -1103,6 +1945,70 @@ class WebMixin:
             job["done"] = 1
             job["finished_at"] = time.time()
 
+    async def _api_sleep(self):
+        """睡眠式整理：合并近重复 + 归档低价值（不删除，可恢复）。"""
+        try:
+            data = await self._read_json()
+            sid = str(data.get("scope", "") or "").strip()
+            if not _validate_scope_id(sid):
+                return error_response("scope 参数非法", status_code=400)
+            report = await self._sleep_consolidate(sid, auto=False)
+            logger.info(
+                f"[长期记忆] 手动睡眠整理 {sid}: 合并 {report.get('merged', 0)} / "
+                f"归档 {report.get('archived', 0)}"
+            )
+            return json_response(report)
+        except Exception as e:
+            logger.warning(f"[长期记忆] 睡眠整理异常: {e}")
+            return error_response(_SAFE_ERROR_MSG, status_code=500)
+
+    async def _api_archive_memory(self):
+        """手动归档/恢复一条记忆；归档只隐藏，不删除。"""
+        try:
+            data = await self._read_json()
+            sid = str(data.get("scope", "") or "").strip()
+            mid = str(data.get("id", "") or "").strip()
+            if not _validate_scope_id(sid) or not mid:
+                return error_response("scope/id 参数非法", status_code=400)
+            want = bool(data.get("archived", True))
+            changed = False
+            target = None
+            async with self._get_memory_lock(sid):
+                mems = await self._load_memories_internal(sid)
+                for m in mems:
+                    if isinstance(m, dict) and str(m.get("id")) == mid:
+                        target = m
+                        m["archived"] = want
+                        if want:
+                            m["archived_at"] = time.time()
+                            m["archive_reason"] = "manual"
+                        else:
+                            m.pop("archived_at", None)
+                            m.pop("archive_reason", None)
+                        changed = True
+                        break
+                if changed:
+                    await self._save_memories_internal(sid, mems)
+            if not changed:
+                return error_response("记忆不存在", status_code=404)
+            if self._get_config("chromadb_enabled", False) and target:
+                try:
+                    if want:
+                        await self._chroma_delete_memory(sid, mid)
+                    elif target.get("embedding"):
+                        await self._chroma_upsert_memory(
+                            sid, mid, target.get("text", ""), target["embedding"],
+                            target.get("type", "summary"), target.get("importance", 3),
+                            target.get("tags", []), target.get("timestamp", time.time()),
+                            target.get("narrative_time", ""),
+                        )
+                except Exception as e:
+                    logger.debug(f"[长期记忆] 归档同步 Chroma 失败（忽略）: {e}")
+            return json_response({"success": True, "id": mid, "archived": want})
+        except Exception as e:
+            logger.warning(f"[长期记忆] 归档记忆异常: {e}")
+            return error_response(_SAFE_ERROR_MSG, status_code=500)
+
     async def _api_reorganize(self):
         """重整记忆（合并同话题碎片 / 拆分混合话题），后台执行，可回滚。"""
         try:
@@ -1132,6 +2038,7 @@ class WebMixin:
                 start_msg = f"准备重整 {count} 条记忆…"
 
             job = self._job("reorg")
+            await self._bump_scope_epoch(sid)
             job.update({
                 "running": True, "scope": sid, "total": 0, "done": 0, "ok": 0,
                 "failed": 0, "error": "", "message": start_msg,
@@ -1244,8 +2151,12 @@ class WebMixin:
             imp = max(1, min(5, int(m.get("importance", 3))))
         except (TypeError, ValueError):
             imp = 3
+        if typ == "summary":
+            imp = max(imp, _importance_floor_for_text(text))
         try:
             ts = float(m.get("timestamp"))
+            if not math.isfinite(ts):
+                ts = time.time()
         except (TypeError, ValueError):
             ts = time.time()
 
@@ -1255,7 +2166,12 @@ class WebMixin:
         dialog_ids = ([str(x) for x in dialog_ids if isinstance(x, str)]
                       if isinstance(dialog_ids, list) else [])
         nt = m.get("narrative_time")
+        nd = m.get("narrative_date")
         mid = m.get("id")
+        # 旧版备份只有 narrative_time：导入时按记忆时间锚定出绝对日期
+        narrative_date = normalize_narrative_date(nd) if isinstance(nd, str) else ""
+        if not narrative_date and isinstance(nt, str) and nt.strip():
+            narrative_date = resolve_narrative_date(nt, ts)
 
         out = {
             "id": mid if isinstance(mid, str) and mid else str(uuid.uuid4()),
@@ -1265,21 +2181,181 @@ class WebMixin:
             "importance": imp,
             "tags": tags,
             "dialog_ids": dialog_ids,
-            "narrative_time": nt if isinstance(nt, str) else "",
+            "narrative_time": nt[:200] if isinstance(nt, str) else "",
+            "narrative_date": narrative_date,
+            "narrative_at": str(m.get("narrative_at") or "")[:40],
+            "narrative_mode": str(m.get("narrative_mode") or "")[:20],
+            "raw_memory": bool(m.get("raw_memory")),
+            "always_inject": bool(m.get("always_inject")),
         }
-        emb = m.get("embedding")
-        if (isinstance(emb, list) and emb
-                and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in emb)):
-            out["embedding"] = [float(x) for x in emb]
+
+        # 旧备份里的类脑字段不能丢：导出/导入必须保留稳定性、链接、情绪等，
+        # 否则一次备份恢复就会把“越用越牢”的记忆打回初始状态。
+        def _num(v, lo, hi, default=0.0):
+            try:
+                n = float(v)
+            except (TypeError, ValueError):
+                return default
+            if not math.isfinite(n):
+                return default
+            return max(lo, min(hi, n))
+
+        try:
+            out["schema_version"] = max(1, min(99, int(m.get("schema_version", 2))))
+        except (TypeError, ValueError):
+            out["schema_version"] = 2
+        out["salience"] = _num(m.get("salience"), 0.0, 1.0, 0.0)
+        out["arousal"] = _num(m.get("arousal"), 0.0, 1.0, 0.0)
+        out["valence"] = _num(m.get("valence"), -1.0, 1.0, 0.0)
+        out["stability"] = _num(m.get("stability"), 0.0, 3650.0, 0.0)
+        out["difficulty"] = _num(m.get("difficulty"), 0.0, 1.0, 0.3)
+        out["last_access"] = _num(m.get("last_access"), 0.0, 1e12, ts)
+        out["confidence"] = _num(m.get("confidence"), 0.0, 1.0,
+                                 0.9 if typ == "raw" else 0.75)
+        try:
+            out["access_count"] = max(0, min(1_000_000, int(m.get("access_count", 0))))
+        except (TypeError, ValueError):
+            out["access_count"] = 0
+        try:
+            out["evidence_count"] = max(1, min(1_000_000, int(m.get("evidence_count", 1))))
+        except (TypeError, ValueError):
+            out["evidence_count"] = 1
+        out["consolidated"] = (m.get("consolidated")
+                               if isinstance(m.get("consolidated"), bool)
+                               else (typ != "episode"))
+        src = m.get("source")
+        out["source"] = src[:32] if isinstance(src, str) else ("user" if typ == "raw" else "summary")
+        out["entities"] = ([str(x)[:64] for x in (m.get("entities") or []) if isinstance(x, str)]
+                           if isinstance(m.get("entities"), list) else [])[:32]
+
+        links = []
+        raw_links = m.get("links")
+        if isinstance(raw_links, list):
+            for link in raw_links[:64]:
+                if not isinstance(link, dict):
+                    continue
+                to = link.get("to")
+                if not isinstance(to, str) or not to:
+                    continue
+                links.append({
+                    "to": to[:128],
+                    "w": _num(link.get("w"), 0.0, 1.0, 0.0),
+                    "last": _num(link.get("last"), 0.0, 1e12, ts),
+                })
+        out["links"] = links
+
+        revisions = []
+        raw_rev = m.get("revisions")
+        if isinstance(raw_rev, list):
+            for rev in raw_rev[-20:]:
+                if isinstance(rev, dict):
+                    revisions.append({
+                        k: rev[k] for k in ("at", "kind", "count", "merged_ids", "merged_texts")
+                        if k in rev
+                    })
+        out["revisions"] = revisions
+        out["merged_from"] = ([str(x)[:128] for x in (m.get("merged_from") or []) if isinstance(x, str)]
+                              if isinstance(m.get("merged_from"), list) else [])[-50:]
+        raw_archived = m.get("archived")
+        out["archived"] = (raw_archived is True or raw_archived == 1)
+        if out["archived"]:
+            out["archived_at"] = _num(m.get("archived_at"), 0.0, 1e12, ts)
+            reason = m.get("archive_reason")
+            out["archive_reason"] = reason[:32] if isinstance(reason, str) else "imported"
+        def _clean_vec(raw):
+            if not isinstance(raw, list) or not raw or len(raw) > _MAX_EMBED_DIM:
+                return None
+            outv = []
+            for x in raw:
+                if isinstance(x, bool) or not isinstance(x, (int, float)):
+                    return None
+                try:
+                    fx = float(x)
+                except (TypeError, ValueError):
+                    return None
+                if not math.isfinite(fx):
+                    return None
+                outv.append(fx)
+            return outv
+
+        emb = _clean_vec(m.get("embedding"))
+        if emb:
+            out["embedding"] = emb
         else:
-            # 没有可用向量 → 标记待补嵌，之后可用「一键补嵌」修复
             out["_embed_failed"] = True
+        facts = []
+        raw_facts = m.get("facts")
+        if isinstance(raw_facts, list):
+            for f in raw_facts[:12]:
+                if not isinstance(f, dict):
+                    continue
+                ft = f.get("text")
+                if not isinstance(ft, str) or not ft.strip() or len(ft) > 200:
+                    continue
+                fv = _clean_vec(f.get("embedding"))
+                if fv:
+                    facts.append({"text": ft.strip(), "embedding": fv})
+        if facts:
+            out["facts"] = facts
+        return out
+    @staticmethod
+    def _sanitize_affection_entry(a):
+        """兼容 2.9.17 / 当前备份里的 affection 段。"""
+        if not isinstance(a, dict):
+            return {}
+        try:
+            score = float(a.get("score", 0.0))
+            if not math.isfinite(score):
+                score = 0.0
+        except (TypeError, ValueError):
+            score = 0.0
+        score = max(-1000.0, min(1000.0, score))
+        def _int(v):
+            try:
+                return max(0, min(1_000_000, int(v)))
+            except (TypeError, ValueError):
+                return 0
+        history = []
+        raw_history = a.get("history")
+        if isinstance(raw_history, list):
+            for h in raw_history[-100:]:
+                if not isinstance(h, dict):
+                    continue
+                try:
+                    delta = float(h.get("delta", 0.0))
+                    if not math.isfinite(delta):
+                        delta = 0.0
+                except (TypeError, ValueError):
+                    delta = 0.0
+                history.append({
+                    "delta": max(-10.0, min(10.0, delta)),
+                    "reason": str(h.get("reason") or "")[:200],
+                    "timestamp": h.get("timestamp") if isinstance(h.get("timestamp"), (int, float)) else time.time(),
+                    "score_after": h.get("score_after") if isinstance(h.get("score_after"), (int, float)) else score,
+                    "level_after": str(h.get("level_after") or "")[:32],
+                })
+        level = compute_level(score)
+        out = {
+            "score": score,
+            "level": level.get("level", "stranger"),
+            "level_cn": level.get("level_cn", "陌生人"),
+            "total_interactions": _int(a.get("total_interactions")),
+            "positive_count": _int(a.get("positive_count")),
+            "negative_count": _int(a.get("negative_count")),
+            "history": history,
+            "last_update": a.get("last_update") if isinstance(a.get("last_update"), (int, float)) else 0.0,
+            "last_eval_time": a.get("last_eval_time") if isinstance(a.get("last_eval_time"), (int, float)) else 0.0,
+        }
+        if not (out["total_interactions"] or out["history"] or out["score"]):
+            return {}
         return out
 
     async def _api_import_backup(self):
-        """从导出的 JSON 恢复数据。导入前对每个受影响作用域自动快照。"""
+        """从导出的 JSON 恢复数据。先完整校验/清洗，再对每个作用域写回。"""
         try:
             payload = await self._read_json()
+            if not isinstance(payload, dict):
+                return error_response("导入内容必须是 JSON 对象", status_code=400)
             blob = payload.get("data") if isinstance(payload.get("data"), dict) else payload
             mode = str(payload.get("mode", "merge") or "merge").lower()
             if mode not in ("merge", "replace"):
@@ -1289,31 +2365,90 @@ class WebMixin:
             scopes = blob.get("scopes")
             if not isinstance(scopes, dict) or not scopes:
                 return error_response("备份里没有任何作用域数据", status_code=400)
+            if len(scopes) > _MAX_IMPORT_SCOPES:
+                return error_response(f"作用域数量超过上限 {_MAX_IMPORT_SCOPES}", status_code=400)
+            raw_total = 0
+            for item in scopes.values():
+                if isinstance(item, dict) and isinstance(item.get("memories"), list):
+                    raw_total += len(item["memories"])
+            if raw_total > _MAX_IMPORT_MEMORIES:
+                return error_response(f"记忆数量超过上限 {_MAX_IMPORT_MEMORIES}", status_code=400)
 
-            done = 0
-            mem_total = 0
-            skipped_total = 0
+            # 第一阶段：只在内存里校验/清洗，不写 KV。
+            plan = []
+            skipped = 0
+            warnings = []
             for sid, item in scopes.items():
                 if not _validate_scope_id(sid) or not isinstance(item, dict):
-                    skipped_total += 1
+                    skipped += 1
+                    warnings.append(f"跳过非法作用域：{str(sid)[:60]}")
                     continue
                 mems = item.get("memories")
                 if not isinstance(mems, list):
-                    skipped_total += 1
+                    skipped += 1
+                    warnings.append(f"跳过无 memories 列表的作用域：{sid[-40:]}")
                     continue
-                # 白名单收敛：非法条目丢弃并计数，不写进 KV
                 cleaned = []
                 for m in mems:
                     c = self._sanitize_memory_entry(m)
                     if c:
                         cleaned.append(c)
                     else:
-                        skipped_total += 1
+                        skipped += 1
                 if not cleaned:
+                    warnings.append(f"作用域无有效记忆：{sid[-40:]}")
                     continue
+                prof = item.get("profile")
+                if prof is not None and not isinstance(prof, str):
+                    warnings.append(f"忽略非法 profile 类型：{sid[-40:]}")
+                    prof = ""
+                if isinstance(prof, str):
+                    prof = prof.strip()
+                    if len(prof) > _MAX_IMPORT_PROFILE_LEN:
+                        prof = prof[:_MAX_IMPORT_PROFILE_LEN]
+                        warnings.append(f"profile 超长已截断：{sid[-40:]}")
+                aff = self._sanitize_affection_entry(item.get("affection"))
+                plan.append((sid, cleaned, prof, aff))
+            if not plan:
+                return error_response("没有可导入的有效记忆", status_code=400)
+
+            done = 0
+            mem_total = 0
+            chroma_done = 0
+            chroma_indexed = 0
+            chroma_missing = 0
+            affection_scopes = 0
+            # 第二阶段：预检通过后才备份并写入。
+            for sid, cleaned, prof, aff in plan:
+                existing_ids = set()
+                if mode == "merge":
+                    try:
+                        existing_ids = {str(x.get("id")) for x in await self._load_memories(sid)
+                                        if isinstance(x, dict) and x.get("id")}
+                    except Exception:
+                        existing_ids = set()
+                id_map = {}
+                used_ids = set()
+                for c in cleaned:
+                    old_id = str(c.get("id") or "")
+                    if not old_id or old_id in existing_ids or old_id in used_ids:
+                        c["id"] = str(uuid.uuid4())
+                    used_ids.add(str(c["id"]))
+                    if old_id:
+                        id_map[old_id] = str(c["id"])
+                for c in cleaned:
+                    links = []
+                    for link in (c.get("links") or []):
+                        if not isinstance(link, dict):
+                            continue
+                        to = id_map.get(str(link.get("to") or ""), str(link.get("to") or ""))
+                        if to and to != c["id"]:
+                            links.append({**link, "to": to})
+                    c["links"] = links
                 await self._backup_memories_snapshot(sid, "导入前自动备份")
+                await self._bump_scope_epoch(sid)
                 if mode == "replace":
-                    await self._save_memories(sid, cleaned)
+                    final_mems = cleaned
                 else:
                     cur = await self._load_memories(sid)
                     existing = {(m.get("text") or "").strip() for m in cur}
@@ -1324,28 +2459,46 @@ class WebMixin:
                             continue
                         existing.add(t)
                         add.append(m)
-                    await self._save_memories(sid, cur + add)
+                    final_mems = cur + add
+                await self._save_memories(sid, final_mems)
+                chroma_info = await self._chroma_rebuild_scope(sid, final_mems)
+                if chroma_info.get("enabled"):
+                    chroma_done += 1
+                    chroma_indexed += int(chroma_info.get("indexed") or 0)
+                    chroma_missing += int(chroma_info.get("missing") or 0)
                 mem_total += len(cleaned)
-                prof = item.get("profile")
-                if isinstance(prof, str) and prof.strip():
+                if isinstance(prof, str) and prof:
                     if mode == "replace":
                         await self._save_profile(sid, prof)
                     elif not (await self._load_profile(sid)):
                         await self._save_profile(sid, prof)
+                if aff:
+                    try:
+                        cur_aff = await self._load_affection(sid)
+                        has_aff = bool(cur_aff.get("total_interactions") or cur_aff.get("history") or cur_aff.get("score"))
+                        if mode == "replace" or not has_aff:
+                            await self._save_affection(sid, aff)
+                            affection_scopes += 1
+                    except Exception as e:
+                        warnings.append(f"affection 写入失败：{sid[-40:]} {e}")
                 done += 1
 
             logger.info(
                 f"[长期记忆] 已导入备份：{done} 个作用域 / {mem_total} 条记忆（mode={mode}）"
-                + (f"，跳过非法条目 {skipped_total} 条" if skipped_total else "")
+                + (f"；跳过 {skipped} 条" if skipped else "")
             )
             return json_response({
                 "scopes": done, "memories": mem_total,
-                "skipped": skipped_total, "mode": mode,
+                "affection_scopes": affection_scopes,
+                "skipped": skipped, "mode": mode,
+                "warnings": warnings[:20],
+                "chroma_scopes": chroma_done,
+                "chroma_indexed": chroma_indexed,
+                "chroma_missing": chroma_missing,
             })
         except Exception as e:
             logger.warning(f"[长期记忆] 导入备份异常: {e}")
             return error_response(_SAFE_ERROR_MSG, status_code=500)
-
     async def _api_migrate_memories(self):
         """把记忆从一个作用域迁移/复制到另一个作用域。
 
@@ -1373,26 +2526,47 @@ class WebMixin:
 
             existing = {(m.get("text") or "").strip() for m in dst_mems}
             added = 0
+            id_map = {}
+            added_items = []
             for m in src_mems:
                 text = (m.get("text") or "").strip()
                 if not text or text in existing:
                     continue
                 item = dict(m)
-                item["id"] = str(uuid.uuid4())  # 重新分配，避免与目标已有 id 冲突
+                old_id = str(m.get("id") or "")
+                new_id = str(uuid.uuid4())  # 重新分配，避免与目标已有 id 冲突
+                item["id"] = new_id
+                if old_id:
+                    id_map[old_id] = new_id
                 dst_mems.append(item)
+                added_items.append(item)
                 existing.add(text)
                 added += 1
+
+            # 迁移后 id 变了：把联想边里的旧 id 指向新 id，
+            # 指向“未迁移条目”的边直接丢弃，避免目标作用域出现悬空链接。
+            for item in added_items:
+                links = []
+                for link in (item.get("links") or []):
+                    if not isinstance(link, dict):
+                        continue
+                    to = id_map.get(str(link.get("to") or ""))
+                    if not to or to == item["id"]:
+                        continue
+                    links.append({**link, "to": to})
+                item["links"] = links
 
             if added:
                 # 迁移前备份目标作用域，便于回滚
                 try:
-                    await self.put_kv_data(self._KV_MEMORIES_BACKUP_PREFIX + dst, {
+                    await self._save_memory_backup(dst, {
                         "timestamp": time.time(),
                         "memories": dst_before,
                     })
                 except Exception as e:
                     logger.warning(f"[长期记忆] 迁移前备份失败，已中止: {e}")
                     return error_response("备份目标作用域失败，已中止迁移", status_code=500)
+                await self._bump_scope_epoch(dst)
                 await self._save_memories(dst, dst_mems)
 
                 # 可选向量后端：把有向量的记忆同步进目标集合
@@ -1414,6 +2588,7 @@ class WebMixin:
             if mode == "move" and added:
                 # 移动会清空源作用域——必须先给源也留一份快照，
                 # 否则"迁移到错误目标"就没有回头路。
+                await self._bump_scope_epoch(src)
                 await self._backup_memories_snapshot(src, f"迁移到 {dst}")
                 await self._save_memories(src, [])
 
@@ -1442,14 +2617,17 @@ class WebMixin:
             backup = await self.get_kv_data(self._KV_MEMORIES_BACKUP_PREFIX + sid, None)
             if not isinstance(backup, dict) or not isinstance(backup.get("memories"), list):
                 return error_response("没有可用的重整备份", status_code=404)
+            await self._bump_scope_epoch(sid)
             await self._save_memories(sid, backup["memories"])
+            chroma_info = await self._chroma_rebuild_scope(sid, backup["memories"])
             # 刻意**不删**备份：误操作后可能需要多次回滚，保留一份兜底更安全
-            logger.info(f"[长期记忆] 已从备份恢复 ({sid})，备份保留")
+            logger.info(f"[长期记忆] 已从备份恢复 ({sid})，备份保留；Chroma 重建={chroma_info}")
             logger.info(f"[长期记忆] 已回滚记忆重整 ({sid}): 恢复 {len(backup['memories'])} 条")
             return json_response({
                 "success": True,
                 "restored": len(backup["memories"]),
                 "backup_time": backup.get("timestamp", 0),
+                "chroma": chroma_info,
             })
         except Exception as e:
             logger.warning(f"[长期记忆] 回滚失败: {e}")

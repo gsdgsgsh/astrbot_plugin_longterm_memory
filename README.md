@@ -1,4 +1,6 @@
-# 🧠 长期记忆插件 v1.0.2
+<p align="center"><img src="logo.png" width="96" alt="长期记忆插件 logo"></p>
+
+# 🧠 长期记忆插件 v2.0.0
 
 为 AstrBot 提供长期记忆能力。自动总结对话、向量检索相关记忆、构建用户画像、追踪好感度——让机器人真正"记住"每个用户。
 
@@ -30,6 +32,7 @@
 ## 🎯 核心功能
 
 - **对话总结**：LLM 定期自动总结对话，压缩为精炼记忆。支持轮数/时间/信息密度/时间跨度四种智能触发
+- **跨插件集成契约（v2.0.0）**：对 `astrbot_plugin_role_state` 提供带版本的公开集成 API（`INTEGRATION_API_VERSION=1`）；见 [`docs/跨插件集成契约.md`](docs/跨插件集成契约.md)
 - **向量检索**：基于语义相似度召回最相关历史记忆，注入对话上下文。支持 NumPy（默认）和 ChromaDB（可选）两种后端
 - **上下文窗口感知**：自动检测模型上下文窗口，短对话跳过记忆检索避免不必要延迟
 - **Embedding 缓存**：LRU 缓存同义查询结果，减少重复 API 调用
@@ -37,8 +40,23 @@
 - **记忆冲突检测**：新总结与已有记忆高度相似时自动判断是否合并更新
 - **叙事时间追踪**：LLM 总结时提取角色扮演中的叙事时间线
 - **人设漂移检测**：LLM 自动检测角色状态变化（身份/年龄/职业等），用户二次确认后更新人设
-- **用户画像**：自动提取用户特征、偏好、习惯，按间隔增量更新
+- **用户画像**：自动提取用户特征、偏好、习惯，按间隔增量更新；默认按 `## 身份 / ## 关系 / ## 重要约束 / ## 偏好 / ## 沟通方式 / ## 当前状态` 输出结构化画像，稳定信息与短期状态分离
+- **L1 工作集**：把最近几轮对话作为短期上下文直接注入，不写入长期记忆
+- **按事实拆条召回**：一条总结会拆成多个原子事实分别建向量，检索取父记忆与子事实的最高分；旧数据可在健康页补齐事实索引
+- **编码门控 / 稳定证据**：近似重复的总结不再新增，改为强化旧记忆并累计 `稳定×N`；重复证据会优先晋升进画像
 - **好感度系统**：追踪用户对机器人的态度变化（LLM 评估 + 规则引擎 + EMA 平滑）
+- **类脑记忆（v2.0.0）**：FSRS 遗忘曲线（越用越牢）、联想边 + 扩散激活（由 A 想到 B）、编码显著性（意料之外的新信息记得更牢）、杏仁核（情绪唤醒/效价给记忆加权）、神经调质慢状态（压力/亲近，缓慢累积与衰减）、工作记忆（跨轮上下文连续）、提取强化；`/ltm_why` 可查看「这条记忆是怎么想起来的」
+- **3D 记忆星图（v2.0.0）**：记忆页新增「列表 / 时间线 / 星图」切换——星图是**全屏视图**（只保留紧凑导航，深空星空背景），头像居中、总结记忆环绕成 3D 球体；鼠标拖拽空白处可上下左右旋转、拖动头像可整体平移、滚轮缩放；半径=时间远近、颜色=重要度、点大小=显著度、亮度=稳定度。固定使用 **深空蓝 + 经典星云 + 柔光** 组合（不提供切换选项）
+- **慢模型长对话**：总结成功后会自动继续消化缓冲区 backlog（最多 8 批），不会因为模型慢而长期只总结最早几轮
+- **记忆健康面板**：Dashboard「健康」页展示向量覆盖、缺向量/嵌入失败、重复簇、超长记忆、归档数、睡眠报告；支持一键全量重嵌
+- **换 Embedding 模型迁移**：健康页可对当前/全部作用域全量重嵌，先自动备份、清空旧 embedding 缓存，再逐批重算并重建 Chroma 索引
+- **混合检索**：复合问题拆成子查询分别召回，叠加人名/地名/数字/日期的字面命中加分，减少“问了四件事只召回两件”的情况
+- **作用域隔离**：管理页/命令清空只影响当前 scope；其他作用域的记忆、缓冲、画像、好感度不受影响
+- **叙事时间线**：总结时提取 `narrative_time`，并把「昨天/下周五/7月21日/圣诞节/春节」锚定成绝对 `narrative_date`；管理页「时间线」按日期归组。旧版记忆没有 `narrative_date` 时，按记录时间归组（兼容旧版数据）
+- **原始记忆（人工注入剧情事件）**：管理页顶部「＋ 原始记忆」可向任意作用域（包括从未聊过的新作用域）写入剧情已发生的事件；弹窗内可勾选「使用 LLM 润色并拆分」（把一大段文字润色后自动拆成多条自包含原始记忆；只改表达、不新增事实，失败自动退回原文并按句拆条）；原始记忆单独带 `raw_memory/always_inject` 标记并生成向量，注入时不受「上下文未达 75% 窗口跳过检索」门槛限制，也不受相似度阈值限制，会作为当前剧情背景强制注入。默认取最近 30 条、总字符预算复用 `max_memory_context_length`。
+- **故事时间状态**：每个作用域独立保存故事时钟与模式（auto/real/story）；支持 `/ltm_time set 2026-12-25 [20:30]`、`real`、`story`、`auto`、`reset`，以及 `/ltm_time_reanchor` 重算旧记忆。`auto` 会读取 AstrBot 配置中的 `provider_settings.datetime_system_prompt`（现实世界时间感知）：开启时按真实时间，关闭时按故事时间；显式 `real/story` 优先。角色扮演括号时间跳跃（三天后/次日/第二天）和节日偏移（圣诞节三天后/平安夜次日）都会写入剧情时间线
+- **睡眠式记忆巩固**：后台按间隔合并近重复总结、归档长期不用的低价值记忆（不删除，管理页可恢复）；重要记忆/敏感关键词/常被召回的记忆受保护。默认关闭，可手动点「🌙 睡眠整理」
+- **Chroma 索引自愈**：导入备份 / 回滚备份后，若启用 ChromaDB，会自动删除旧集合并按 KV 向量重建索引；缺向量的条目会提示补嵌
 - **Dashboard 插件页面**：管理界面并入 AstrBot Dashboard（总览/记忆/画像/好感度/配置），免独立端口与自建登录
 
 ### 历史上已移除的功能
@@ -56,11 +74,19 @@
 | `/ltm_buffer` | 查看当前缓冲区（待总结的对话） |
 | `/ltm_stats` | 查看记忆统计信息 |
 | `/ltm_summary` | 手动触发对话总结 |
+| `/ltm_time` | 查看当前会话的故事时间/模式 |
+| `/ltm_time set <日期> [时间]` | 设置故事时间，例如 `/ltm_time set 2026-12-25 20:30` |
+| `/ltm_time real` | 使用真实时间，不采用故事锚点 |
+| `/ltm_time story` | 使用故事时间 |
+| `/ltm_time auto` | 自动选择（有故事日期用故事，否则真实） |
+| `/ltm_time reset` | 重置故事时间，避免新故事继承旧剧情日期 |
+| `/ltm_time_reanchor [日期]` | 按故事时间顺序重算旧记忆的叙事日期 |
 | `/ltm_clear` | 清除当前作用域全部数据（需二次确认） |
 | `/ltm_profile` | 查看当前用户画像 |
 | `/ltm_profile_update` | 手动更新用户画像 |
 | `/ltm_profile_clear` | 清除当前用户画像 |
 | `/ltm_affection` | 查看好感度 |
+| `/ltm_why` | 查看上次召回的记忆是「怎么想起来的」（向量相似 / 工作记忆 / 联想路径） |
 | `/ltm_persona_pending` | 查看待确认的人设变化 |
 | `/ltm_persona_confirm` | 确认应用人设变化 |
 | `/ltm_persona_reject` | 拒绝人设变化 |
@@ -76,7 +102,7 @@
 
 **管理功能**：
 - 📊 总览（统计卡片 / 近 14 天记忆增长折线 / 各作用域记忆量 / **嵌入诊断** / **一键重新嵌入全部**）
-- 📝 记忆管理（**内容搜索**、类型筛选、**仅看嵌入失败**、单条重新嵌入、**批量补嵌**、**批量删除失败项**、**待总结缓冲区查看**）
+- 📝 记忆管理（**内容搜索**、类型筛选、**仅看嵌入失败**、单条重新嵌入、**批量补嵌**、**批量删除失败项**、**待总结缓冲区查看**、**列表 / 3D 星图切换**）
 - 👤 用户画像（查看 / 编辑 / 清除）
 - ❤️ 好感度（分数、等级、趋势图、近期变化）
 - ⚙️ 配置（可视化编辑并保存）
@@ -119,16 +145,18 @@
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `memory_scope` | `conversation` | 隔离策略：`conversation`（按对话隔离，推荐）/ `user` / `group_user` / `user_bot` |
+| `memory_person` | `third` | 新总结与画像的人称：`third`=用户/助手；`first_third`=用户用「他/她」、角色/助手用「你」（与人格提示词里的「你」一致；只影响之后新生成内容；旧值 `first_second` 兼容为 `first_third`） |
 | `memory_limit` | `500` | 每作用域最多记忆条数 |
 | `memory_eviction_strategy` | `importance` | 淘汰策略：`importance`=按留存价值（0.55×重要性+0.45×新鲜度，类型权重 总结1.0/原始0.6）淘汰，推荐；`fifo`=淘汰最旧的（旧版行为） |
-| `retrieve_top_k` | `3` | 每次检索返回数 |
-| `similarity_threshold` | `0.7` | 相似度阈值 (0~1) |
+| `retrieve_top_k` | `5` | 每次检索返回数；复合问题建议 4~5 |
+| `memory_conflict_similarity_threshold` | `0.8` | 触发冲突判断的最低相似度；计划/偏好变更交给 LLM 判断是否更新 |
+| `similarity_threshold` | `0.38` | 相似度阈值 (0~1)；默认按 Qwen3-Embedding 实测调到 0.38（相关记忆约 0.40~0.61，无关约 0.25~0.30） |
 | `retrieve_diversity_lambda` | `0.7` | 检索多样性系数 (0~1)：1=只按相关性（可能召回多条同话题记忆），越小越分散；近重复记忆始终会被剔除 |
 | `context_window_tokens` | `0` | 模型上下文窗口 (tokens)。0=自动检测。对话 token 达 75% 时启用记忆检索 |
 | `chromadb_enabled` | `false` | 启用 ChromaDB 向量后端（需 `pip install chromadb`） |
 | `max_single_memory_chars` | `200` | 单条记忆注入最大字符数 |
 | `max_memory_context_length` | `2000` | 注入的记忆上下文总长上限（字符） |
-| `llm_timeout_seconds` | `60` | LLM 调用超时（秒） |
+| `llm_timeout_seconds` | `120` | LLM 调用超时（秒）。单批结构化输出较慢，60 容易超时 |
 | `llm_max_retries` | `2` | LLM 调用失败重试次数 |
 
 ### 📦 总结设置
@@ -214,6 +242,44 @@ AI 会读取你的**实际互动记录**——累计次数与正负比例、最�
 |------|--------|------|
 | `memory_decay_enabled` | `true` | 越久远记忆权重越低 |
 | `memory_decay_lambda` | `0.02` | 衰减系数，0.02≈35 天减半，0.05≈14 天 |
+
+### 🧬 类脑记忆（v2.0.0 新增）
+
+默认开启。它改变的是「记忆怎么被记住、想起、遗忘」，**不改存储格式**——旧记忆在读取时会自动补全新字段，无需迁移。
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `brain_enabled` | `true` | 总开关。关掉 = 完全回到旧版行为 |
+| `brain_forgetting_model` | `fsrs` | `fsrs`=记忆稳定性模型（默认）/ `exp`=旧版固定指数衰减 |
+| `brain_access_boost` | `0.35` | 每次成功召回对稳定性的增益（间隔效应） |
+| `brain_access_flush_seconds` | `300` | 访问记录合并落盘间隔（秒） |
+| `brain_salience_enabled` | `true` | 编码显著性（重要性 + 新颖度 + 情绪唤醒） |
+| `brain_amygdala_enabled` | `true` | 杏仁核：评估情绪唤醒/效价，高唤醒记忆更显著、更稳定、提取强化更快 |
+| `brain_amygdala_weight` | `0.2` | 情绪唤醒在显著度里的权重（0~0.4）；0 仍存情绪但不加权 |
+| `brain_hormone_enabled` | `true` | 神经调质慢状态：压力/亲近累积与衰减，影响编码和召回偏向 |
+| `brain_hormone_weight` | `0.12` | 慢状态影响权重（0~0.3） |
+| `brain_hormone_stress_half_life_hours` | `6.0` | 压力半衰期（小时） |
+| `brain_hormone_bond_half_life_hours` | `48.0` | 亲近半衰期（小时） |
+| `brain_sleep_enabled` | `false` | 睡眠式记忆巩固：后台合并近重复、归档低价值记忆（不删除） |
+| `brain_sleep_interval_hours` | `24.0` | 每个作用域的整理间隔（小时） |
+| `brain_sleep_duplicate_threshold` | `0.94` | 近重复判定 cosine 阈值 |
+| `brain_sleep_archive_days` | `120` | 超过多少天且从未召回的低价值记忆可归档 |
+| `brain_sleep_protect_importance` | `4` | 重要度达到此值永不自动归档 |
+| `brain_link_enabled` | `true` | 写入新记忆时建立联想边 |
+| `brain_link_threshold` | `0.55` | 建边最低相似度 |
+| `brain_link_cap` | `8` | 单条记忆最多联想边数 |
+| `brain_spread_enabled` | `true` | 检索时扩散激活（由 A 想到 B） |
+| `brain_spread_hops` | `2` | 扩散跳数（建议 1~2，内部最多 3） |
+| `brain_spread_decay` | `0.5` | 每跳激活衰减 |
+| `brain_assoc_boost` | `0.25` | 联想/工作记忆对检索分的加成幅度 |
+| `brain_wm_enabled` | `true` | 工作记忆（跨轮激活余温） |
+| `brain_wm_capacity` | `4` | 工作记忆槽位数（人脑约 4） |
+| `brain_wm_tau_minutes` | `10` | 工作记忆激活衰减时间常数（分钟） |
+
+**想回到旧版排序**：把 `brain_enabled` 设为 `false` 即可完全回退；若想保留部分机制，可只关 `brain_spread_enabled` / `brain_wm_enabled` 并把 `brain_forgetting_model` 改回 `exp`（显著度仍会参与排序，如需完全一致再关 `brain_salience_enabled`）。
+
+> ⚠️ `fsrs` 模型的排序结果与旧版不同：从未被召回过的老记忆会略靠后，而反复被用到的记忆会明显更靠前——这是刻意设计（对应「间隔效应」）。
+> 另外，FSRS 的遗忘是**幂律**而非指数：老记忆不会像旧版那样被「几乎完全抹掉」，而是维持在较低的可提取性（更接近人脑）。如果你希望更激进地淘汰旧记忆，把 `brain_forgetting_model` 改回 `exp`。
 
 > ℹ️ 本插件已不再包含 WebUI 相关配置：`webui_enabled` / `webui_host` / `webui_port` / `webui_style` / `webui_token` / `totp_enabled`
 > 六个配置项**已移除**——管理界面并入 AstrBot Dashboard，鉴权由 Dashboard 统一负责。
@@ -310,7 +376,7 @@ docker logs <容器名> 2>&1 | grep -iE "Cleared KV data|Deleted persistent data
 
 ## 📄 许可证
 
-[MIT](./LICENSE) © 2026 Super Z
+[MIT](./LICENSE) © 2026 gsdgsgsh
 
 ## 🤝 贡献
 
@@ -321,3 +387,17 @@ docker logs <容器名> 2>&1 | grep -iE "Cleared KV data|Deleted persistent data
 3. **管理页接口**：新增后端路由必须在 `register_web_apis()` 中登记，前端通过 bridge 的 `apiGet/apiPost` 调用（endpoint 不带插件名前缀）
 
 > 📝 完整版本变更记录请查看 [changelog.md](./changelog.md)
+
+## 🧪 本地自测
+
+```bash
+# 后端全部自测（starmap / web-starmap / brain / core-brain / config-sync）
+python tests/run_all.py
+
+# 星图渲染器（投影 / 拾取 / 缩放 / 平移 / 旋转 / 复位）
+node tests/test_starmap_renderer.js
+
+# 前端语法检查
+node --check pages/memory/starmap.js
+node --check pages/memory/app.js
+```

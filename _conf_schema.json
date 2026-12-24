@@ -22,19 +22,24 @@
   "llm_timeout_seconds": {
     "description": "[llm_timeout_seconds] LLM 调用超时时间（秒）",
     "type": "int",
-    "default": 60
+    "default": 120,
+    "hint": "总结/画像/记忆重整都走这个超时。单批结构化输出较慢，60 秒容易超时（表现为日志里『失败: 』后面空白），建议 120"
   },
   "llm_max_retries": {
     "description": "[llm_max_retries] LLM 调用失败最大重试次数",
     "type": "int",
     "default": 2
   },
-
   "memory_scope": {
     "description": "[memory_scope] 记忆隔离范围",
     "type": "string",
     "default": "conversation",
-    "options": ["user", "group_user", "user_bot", "conversation"],
+    "options": [
+      "user",
+      "group_user",
+      "user_bot",
+      "conversation"
+    ],
     "hint": "conversation: 按 AstrBot 会话隔离（推荐，同一用户的每个对话各自拥有独立记忆/画像）；user: 按 unified_msg_origin 隔离（所有对话共享）；group_user: 按 group_id + user_id 隔离；user_bot: 在 user 基础上进一步按机器人 self_id 隔离"
   },
   "memory_limit": {
@@ -47,7 +52,10 @@
     "description": "[memory_eviction_strategy] 记忆淘汰策略：importance=按留存价值淘汰（推荐），fifo=按时间淘汰最旧的",
     "type": "string",
     "default": "importance",
-    "options": ["importance", "fifo"],
+    "options": [
+      "importance",
+      "fifo"
+    ],
     "hint": "importance：留存价值 = 0.55×重要性 + 0.45×新鲜度，再乘类型权重（总结 1.0 / 原始 0.6）。避免姓名、生日这类关键记忆被无关的新记忆挤掉；fifo 为旧版行为"
   },
   "keep_raw_messages": {
@@ -55,16 +63,15 @@
     "type": "bool",
     "default": false
   },
-
   "retrieve_top_k": {
     "description": "[retrieve_top_k] 每次检索返回的最相似记忆数量",
     "type": "int",
-    "default": 3
+    "default": 5
   },
   "similarity_threshold": {
     "description": "[similarity_threshold] 检索记忆时的相似度阈值（0.0-1.0）",
     "type": "float",
-    "default": 0.7
+    "default": 0.38
   },
   "retrieve_diversity_lambda": {
     "description": "[retrieve_diversity_lambda] 检索结果多样性系数 (0~1)：在「相关」与「不重复」之间的折中。1=只按相关性排序（可能召回多条讲同一件事的记忆），越小越分散",
@@ -99,7 +106,10 @@
     "description": "[memory_inject_position] 记忆注入位置。推荐 extra_user_content（本轮有效、不持久化，且不破坏模型 prompt 缓存）；system_prompt 每轮变化会显著增加成本与首 token 延迟",
     "type": "string",
     "default": "extra_user_content",
-    "options": ["extra_user_content", "system_prompt"]
+    "options": [
+      "extra_user_content",
+      "system_prompt"
+    ]
   },
   "memory_importance_enabled": {
     "description": "[memory_importance_enabled] 启用记忆重要性评分：LLM 总结时为记忆打分(1-5)，检索时高分优先",
@@ -116,6 +126,12 @@
     "type": "bool",
     "default": true
   },
+  "memory_conflict_similarity_threshold": {
+    "description": "[memory_conflict_similarity_threshold] 触发冲突判断的最低向量相似度 (0~1)",
+    "type": "float",
+    "default": 0.8,
+    "hint": "越低越容易把「旧计划/旧偏好」交给 LLM 判断是否更新；0.8 适合计划变更（如青城山改为都江堰）"
+  },
   "max_single_memory_chars": {
     "description": "[max_single_memory_chars] 单条记忆注入时的最大字符数（超出截断）",
     "type": "int",
@@ -126,7 +142,6 @@
     "type": "int",
     "default": 2000
   },
-
   "summary_trigger_rounds": {
     "description": "[summary_trigger_rounds] 触发 LLM 总结的用户消息数",
     "type": "int",
@@ -154,7 +169,13 @@
     "default": "请总结以下对话中值得长期记住的信息（用户的事实、偏好、习惯、重要事件、约定等）。\n对话内容：\n{对话历史}",
     "hint": "必须包含 {对话历史}。注意：插件会自动追加「按话题拆分输出 JSON」的要求与已有记忆，无需在此重复"
   },
-
+  "memory_person": {
+    "description": "[memory_person] 新总结记忆与用户画像的人称：third=用户/助手（旧默认）；first_third=用户用「他/她」，角色/助手用「你」（与人格提示词里的「你」一致）",
+    "type": "string",
+    "default": "third",
+    "options": ["third", "first_third"],
+    "hint": "只影响之后新生成的总结和画像，不会改写已有记忆；first_third 适合角色扮演，让记忆写成“她答应明天去书店，你陪她去”。旧值 first_second 会按 first_third 兼容处理"
+  },
   "profile_enabled": {
     "type": "bool",
     "default": false,
@@ -180,13 +201,16 @@
   "profile_prompt_template": {
     "description": "[profile_prompt_template] 用户画像生成提示词模板（必须包含 {现有画像} 与 {记忆列表} 占位符）",
     "type": "text",
-    "default": "根据以下记忆总结，在【现有画像】的基础上做**增补与修正**：\n\n1. **先保留**现有画像中仍然有效的条目——即使本次记忆没有提到，也不要删除\n2. 再根据【记忆总结】补充新特征；与现有内容重复的合并成一条\n3. 只有当新记忆**明确推翻**旧信息时，才修改/替换旧条目\n4. 只记录**实际用户**的真实信息，忽略角色扮演设定、虚构情节或故事内容\n5. 禁止记录「核心意图」「当前任务」「待解决问题」，也不要记录助手的待办\n\n输出要求：\n- 每行一条，以 \"- \" 开头，形如 `- 姓名: xxx` / `- 性格: xxx` / `- 兴趣: xxx` / `- 偏好: xxx` / `- 重要事实: xxx`\n- 每条不超过 40 字，**总共不超过 25 条**（总长度不超过 800 字）\n- 不要写成段落\n\n现有画像：{现有画像}\n\n记忆总结：\n{记忆列表}",
+    "default": "你在维护一份给对话模型阅读的【用户画像】。它不是记忆流水账，而是每轮注入、帮助模型理解用户的稳定摘要。\n\n更新规则：\n1. 先保留【现有画像】中仍然有效的条目；只有新记忆明确推翻时才修改。\n2. 只记录实际用户的真实信息，忽略角色扮演、虚构情节、猜测和助手建议。\n3. 按下面 Markdown 小节输出，没有内容的小节省略：\n## 身份\n## 关系\n## 重要约束\n## 偏好\n## 沟通方式\n## 当前状态\n4. 每行一条，格式“- 字段：值”，可附“（时间/来源）”；同一事实只出现一次。\n5. 不设“重要事实”分类。临时事件、一次性计划、助手待办不写入；但近期明确的约定、计划、重要变化放“当前状态”并带日期。\n6. 全篇不超过 12 条、600 字；优先写称呼、关系、长期偏好、沟通禁忌、压力时的应对。\n7. 健康、过敏、忌口、禁忌等硬约束必须写进「## 重要约束」，即使记忆列表很长也不能省略。\n8. 记忆列表中的 [稳定×N] 只是证据标记，不要输出到画像里；优先把这类事实写进稳定小节，没有标记的一次性事件不要写进稳定小节。\n9. “当前状态”只保留最近 30 天且仍会影响对话的内容；过期、已完成或纯琐事不写。\n10. 不要输出解释、空话或代码块。\n\n示例（只学结构，不要照抄内容）：\n## 身份\n- 称呼：阿澈\n- 城市：重庆（2026-11 起；工作在成都）\n## 关系\n- 伴侣：小满，康复治疗师\n## 重要约束\n- 过敏：花生（外食严格规避）\n## 偏好\n- 咖啡：浅烘手冲，不加糖\n## 沟通方式\n- 压力大时先共情，再给建议\n## 当前状态\n- 2026-11-20：项目事故后情绪崩溃，睡眠差\n- 2026-11-27：计划带小满去都江堰\n\n现有画像：\n{现有画像}\n\n记忆总结：\n{记忆列表}",
     "hint": "必须包含 {现有画像} 和 {记忆列表} 占位符"
   },
   "profile_inject_position": {
     "type": "string",
     "default": "extra_user_content",
-    "options": ["extra_user_content", "system_prompt"],
+    "options": [
+      "extra_user_content",
+      "system_prompt"
+    ],
     "description": "[profile_inject_position] 画像注入位置。推荐 extra_user_content（本轮有效、不持久化，且不破坏模型 prompt 缓存）"
   },
   "profile_max_chars": {
@@ -195,7 +219,6 @@
     "description": "[profile_max_chars] 画像**注入时**的最大字符数（超出才截断）",
     "hint": "只影响注入长度，不会再截断保存内容——画像是完整存下来的"
   },
-
   "affection_enabled": {
     "description": "[affection_enabled] 启用亲密度系统（追踪用户与助手的关系远近，并影响回复语气）",
     "type": "bool",
@@ -236,7 +259,10 @@
     "description": "[affection_inject_position] 好感度上下文注入位置",
     "type": "string",
     "default": "extra_user_content",
-    "options": ["extra_user_content", "system_prompt"]
+    "options": [
+      "extra_user_content",
+      "system_prompt"
+    ]
   },
   "affection_analysis_prompt_template": {
     "description": "[affection_analysis_prompt_template] LLM 好感度分析 prompt 模板（必须输出 JSON: {\"delta\": 数值, \"reason\": \"原因\"}）",
@@ -248,13 +274,201 @@
     "description": "[affection_level_thresholds] 好感等级阈值配置",
     "type": "object",
     "items": {
-      "nemesis_max": {"description": "仇敌上限", "type": "int", "default": -71},
-      "hostile_max": {"description": "敌对上限", "type": "int", "default": -41},
-      "cold_max": {"description": "冷淡上限", "type": "int", "default": -11},
-      "stranger_max": {"description": "陌生人上限", "type": "int", "default": 10},
-      "acquaintance_max": {"description": "熟人上限", "type": "int", "default": 30},
-      "friend_max": {"description": "朋友上限", "type": "int", "default": 55},
-      "close_friend_max": {"description": "好友上限", "type": "int", "default": 75}
+      "nemesis_max": {
+        "description": "仇敌上限",
+        "type": "int",
+        "default": -71
+      },
+      "hostile_max": {
+        "description": "敌对上限",
+        "type": "int",
+        "default": -41
+      },
+      "cold_max": {
+        "description": "冷淡上限",
+        "type": "int",
+        "default": -11
+      },
+      "stranger_max": {
+        "description": "陌生人上限",
+        "type": "int",
+        "default": 10
+      },
+      "acquaintance_max": {
+        "description": "熟人上限",
+        "type": "int",
+        "default": 30
+      },
+      "friend_max": {
+        "description": "朋友上限",
+        "type": "int",
+        "default": 55
+      },
+      "close_friend_max": {
+        "description": "好友上限",
+        "type": "int",
+        "default": 75
+      }
     }
+  },
+  "brain_enabled": {
+    "description": "[brain_enabled] 类脑记忆机制总开关：开启后记忆会像人脑一样「越用越牢、会联想、会遗忘、有工作记忆」。关闭则完全回退到旧版行为",
+    "type": "bool",
+    "default": true,
+    "hint": "这是所有 brain_* 配置的总开关。子项可单独关闭（如只想保留遗忘曲线、不要联想扩散）；出问题时可一键关掉回到旧行为"
+  },
+  "brain_forgetting_model": {
+    "description": "[brain_forgetting_model] 遗忘模型：fsrs=类脑记忆稳定性模型（被反复想起的记忆更牢）；exp=旧版固定指数衰减",
+    "type": "string",
+    "default": "fsrs",
+    "options": [
+      "fsrs",
+      "exp"
+    ],
+    "hint": "fsrs 对应「间隔效应」：同一条记忆每次被成功召回，稳定性就上升，衰减变慢；exp 只按时间衰减，不看使用次数"
+  },
+  "brain_access_boost": {
+    "description": "[brain_access_boost] 每次成功召回对记忆稳定性的强化幅度（0~1，默认 0.35）",
+    "type": "float",
+    "default": 0.35,
+    "hint": "越大越容易「越用越牢」。实际增益还取决于「距上次想起多久」——越久没想起（越费力）强化越大，刚想过则几乎不涨（间隔效应）"
+  },
+  "brain_access_flush_seconds": {
+    "description": "[brain_access_flush_seconds] 提取强化（访问次数/稳定性）合并落盘的最小间隔（秒）",
+    "type": "int",
+    "default": 300,
+    "hint": "召回是高频操作，若每次都写全量记忆会变慢；默认 5 分钟合并写一次。热重载会丢失最近一次未落盘的强化记录（仅影响衰减速度，不影响记忆内容）"
+  },
+  "brain_salience_enabled": {
+    "description": "[brain_salience_enabled] 编码显著性：写入时按「重要性 + 新颖度 + 情绪唤醒」给记忆打显著度，显著度高的记忆更牢、排序更靠前",
+    "type": "bool",
+    "default": true,
+    "hint": "新颖度 = 1 - 与已有记忆的最大相似度。因此「意料之外的新信息」比「复述旧事」更容易被记住"
+  },
+  "brain_amygdala_enabled": {
+    "description": "[brain_amygdala_enabled] 杏仁核：总结时评估每条记忆的情绪唤醒与效价，高唤醒记忆更显著、初始稳定度更高、提取强化更快",
+    "type": "bool",
+    "default": true,
+    "hint": "LLM 未输出情绪字段时用关键词规则兜底；关闭后 arousal/valence 恒为 0，完全回退旧行为"
+  },
+  "brain_amygdala_weight": {
+    "description": "[brain_amygdala_weight] 情绪唤醒在编码显著度中的权重 (0~0.4)",
+    "type": "float",
+    "default": 0.2,
+    "hint": "越大情绪对记忆强度影响越明显；0 等于只保留重要性/新颖度，但不关闭情绪存储"
+  },
+  "brain_hormone_enabled": {
+    "description": "[brain_hormone_enabled] 神经调质慢状态：压力/亲近会缓慢累积和衰减，影响记忆编码与召回偏向",
+    "type": "bool",
+    "default": true,
+    "hint": "压力来自负性高唤醒事件，亲近来自正性高唤醒事件；关闭后完全回退旧行为"
+  },
+  "brain_hormone_weight": {
+    "description": "[brain_hormone_weight] 压力/亲近对编码显著度与召回排序的影响权重 (0~0.3)",
+    "type": "float",
+    "default": 0.12,
+    "hint": "越大慢状态影响越明显；建议 0.08~0.18，过大可能让排序偏离相关性"
+  },
+  "brain_hormone_stress_half_life_hours": {
+    "description": "[brain_hormone_stress_half_life_hours] 压力半衰期（小时），压力按此速度衰减",
+    "type": "float",
+    "default": 6.0,
+    "hint": "6 小时约等于一晚睡醒后压力减半；越长压力越持久"
+  },
+  "brain_hormone_bond_half_life_hours": {
+    "description": "[brain_hormone_bond_half_life_hours] 亲近半衰期（小时），亲近按此速度衰减",
+    "type": "float",
+    "default": 48.0,
+    "hint": "关系状态变化比压力慢；48 小时约两天减半"
+  },
+  "brain_sleep_enabled": {
+    "description": "[brain_sleep_enabled] 睡眠式记忆巩固：后台按间隔合并近重复记忆、归档长期不用的低价值记忆（不删除，可恢复）",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭；开启后不会主动发消息，只在后台整理。重要记忆/含敏感关键词/常被召回的记忆不会被归档"
+  },
+  "brain_sleep_interval_hours": {
+    "description": "[brain_sleep_interval_hours] 每个作用域两次睡眠整理的间隔（小时）",
+    "type": "float",
+    "default": 24.0,
+    "hint": "默认一天一次；整理本身不调用 LLM/Embedding"
+  },
+  "brain_sleep_duplicate_threshold": {
+    "description": "[brain_sleep_duplicate_threshold] 判定近重复记忆的 cosine 阈值 (0.5~0.999)",
+    "type": "float",
+    "default": 0.94,
+    "hint": "越高越保守；0.94 只合并几乎同义的总结，避免误合并"
+  },
+  "brain_sleep_archive_days": {
+    "description": "[brain_sleep_archive_days] 超过多少天且从未被召回的低价值记忆可自动归档",
+    "type": "int",
+    "default": 120,
+    "hint": "归档不删除；管理页可恢复，星图/检索会跳过归档记忆"
+  },
+  "brain_sleep_protect_importance": {
+    "description": "[brain_sleep_protect_importance] 重要度达到此值的记忆永不自动归档",
+    "type": "int",
+    "default": 4,
+    "hint": "另有姓名/生日/联系方式/家人/健康等关键词保护"
+  },
+  "brain_link_enabled": {
+    "description": "[brain_link_enabled] 联想边：写入新记忆时，与相似/同标签的旧记忆建立双向连接，形成记忆网络",
+    "type": "bool",
+    "default": true,
+    "hint": "联想边的意义是「线索→关联记忆」：提到 A 时能顺着边想起相关的 B。关闭后只剩纯向量检索"
+  },
+  "brain_link_threshold": {
+    "description": "[brain_link_threshold] 建立联想边所需的最低相似度 (0~1)",
+    "type": "float",
+    "default": 0.55,
+    "hint": "越低联想越丰富、也越容易乱连；0.55 表示「中等相关」即可连边"
+  },
+  "brain_link_cap": {
+    "description": "[brain_link_cap] 每条记忆最多保存的联想边数量",
+    "type": "int",
+    "default": 8,
+    "hint": "超出后淘汰最弱的一条边。数值越大扩散越丰富，但存储与计算略增"
+  },
+  "brain_spread_enabled": {
+    "description": "[brain_spread_enabled] 检索时启用扩散激活：以向量命中为种子，沿联想边走 1~2 跳，把通过联想想起的记忆也纳入候选",
+    "type": "bool",
+    "default": true,
+    "hint": "这是「由 A 想到 B」的来源。带相似度护栏，不会联想跑到十万八千里"
+  },
+  "brain_spread_hops": {
+    "description": "[brain_spread_hops] 扩散激活的跳数（1~2 推荐）",
+    "type": "int",
+    "default": 2,
+    "hint": "1 跳 = 只联想直接相邻的记忆；2 跳 = 允许「A→B→C」。跳数越多越容易跑题，插件内部最多取 3"
+  },
+  "brain_spread_decay": {
+    "description": "[brain_spread_decay] 每跳的激活衰减系数 (0~1)",
+    "type": "float",
+    "default": 0.5,
+    "hint": "0.5 表示每多跳一层，激活减半。越大联想越远"
+  },
+  "brain_assoc_boost": {
+    "description": "[brain_assoc_boost] 工作记忆/联想激活对检索分数的加成幅度（0~1）",
+    "type": "float",
+    "default": 0.25,
+    "hint": "0.25 = 激活最高的记忆检索分 ×1.25。调大更「跟着上下文走」，调小更依赖字面相关性"
+  },
+  "brain_wm_enabled": {
+    "description": "[brain_wm_enabled] 工作记忆：把最近几轮召回过的记忆保留为「激活余温」，下一轮检索时获得加成，让连续话题更连贯",
+    "type": "bool",
+    "default": true,
+    "hint": "对应前额叶工作记忆。能减少「同一话题每轮都要重新检索、结果还不一样」的抖动"
+  },
+  "brain_wm_capacity": {
+    "description": "[brain_wm_capacity] 工作记忆容量（槽位数，人脑约 4）",
+    "type": "int",
+    "default": 4,
+    "hint": "3~7 之间比较合理；越大保留的上下文越多，也越可能带入不相关信息"
+  },
+  "brain_wm_tau_minutes": {
+    "description": "[brain_wm_tau_minutes] 工作记忆激活衰减时间常数（分钟）",
+    "type": "int",
+    "default": 10,
+    "hint": "10 分钟表示约 10 分钟后激活衰减到 37%；话题切换后旧记忆的影响会自然消退"
   }
 }

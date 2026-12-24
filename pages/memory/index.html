@@ -4,19 +4,21 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>长期记忆</title>
-  <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./style.css?v=20261115u">
 </head>
 <body>
   <header class="bar">
     <div class="brand">🧠 <b>长期记忆</b><span class="sub" id="scopeHint"></span></div>
     <div class="spacer"></div>
-    <select id="scopeSelect" class="scope" title="选择会话作用域"></select>
+    <button id="rawAddBtn" class="btn" title="为任意作用域注入剧情事件（原始记忆，始终注入）">＋ 原始记忆</button>
+    <select id="scopeSelect" class="scope" title="选择作用域"></select>
     <button id="refreshBtn" class="btn" title="刷新">刷新</button>
   </header>
 
   <nav class="tabs" id="tabs">
     <button class="tab active" data-tab="overview">总览</button>
     <button class="tab" data-tab="memories">记忆</button>
+    <button class="tab" data-tab="health">健康</button>
     <button class="tab" data-tab="profile">画像</button>
     <button class="tab" data-tab="affection">好感度</button>
     <button class="tab" data-tab="config">配置</button>
@@ -30,6 +32,7 @@
   </div>
 
   <div id="toasts"></div>
-  <script type="module" src="./app.js"></script>
+  <script src="./starmap.js?v=20261115u"></script>
+  <script type="module" src="./app.js?v=20261115u"></script>
 </body>
 </html>

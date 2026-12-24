@@ -7,6 +7,7 @@
 var bridge = window.AstrBotPluginPage;
 var state = {
   tab: "overview", scope: "", scopes: [], cfg: {},
+  overview: null, story: null,
   mems: [],                                   // 当前作用域记忆缓存（供筛选使用）
   buffer: null,                               // 待总结缓冲区快照
   bufferOpen: false,
@@ -14,6 +15,17 @@ var state = {
   hasBackup: false,                           // 是否存在记忆重整备份（可回滚）
   reorgPending: 0,                            // 上次重整失败的条目数（可单独重试）
   editingId: "",                              // 正在编辑的记忆 id
+  memView: "list",                            // 记忆视图：list=列表 / star=3D 星图
+  starData: null,                             // 最近一次星图 API 数据
+  starInst: null,                             // 星图渲染器实例（切换/离开时销毁）
+  starToken: 0,                               // 防止异步请求返回时已经切走视图
+  starCache: {},                              // scope -> {at, data}，切回星图不重复请求
+  hormones: null,                             // 当前作用域的压力/亲近慢状态
+  sleepReport: null,                          // 上次睡眠整理报告
+  archivedCount: 0,                           // 已归档记忆数
+  starStyle: "soft",                          // 星点样式（soft/sparkle/diamond/ring/bokeh/core）
+  starTheme: "deep",                          // 固定深空蓝
+  sceneStyle: "classic",                      // 整体样式（classic/constellation/minimal/hud/bokeh）
   filter: { q: "", type: "", failedOnly: false }
 };
 
@@ -45,7 +57,12 @@ function shortScope(id) {
     var parts = s.split(":");
     var cid = parts[parts.length - 1] || "";
     var origin = parts.slice(1, parts.length - 1).join(":");
-    return "会话 " + cid.slice(0, 8) + " · " + origin;
+    var platform = origin.split(":")[0] || "";
+    var bits = origin.split("!");
+    var user = bits.length > 1 ? bits[1] : "";
+    var label = "会话 " + cid.slice(0, 8) + " · " + platform + (user ? " / " + user : "");
+    if (!platform && !user) label = "会话 " + cid.slice(0, 8) + " · " + origin;
+    return label.length > 38 ? label.slice(0, 36) + "…" : label;
   }
   return s.length > 34 ? s.slice(0, 32) + "…" : s;
 }
@@ -60,7 +77,9 @@ async function apiGet(endpoint, params) {
   return await bridge.apiGet(endpoint, params || {});
 }
 async function apiPost(endpoint, body) {
-  return await bridge.apiPost(endpoint, body || {});
+  var r = await bridge.apiPost(endpoint, body || {});
+  state.starCache = {};                       // 任何写操作后星图缓存作废
+  return r;
 }
 
 /* ---------- 零依赖 SVG 图表 ---------- */
@@ -112,8 +131,8 @@ function chartBars(items) {
 }
 
 /* ---------- 作用域 ---------- */
-async function loadScopes() {
-  var d = await apiGet("scopes");
+async function loadScopes(preloaded) {
+  var d = preloaded || await apiGet("scopes");
   state.scopes = (d && d.scopes) || [];
   state.memoryScope = (d && d.memory_scope) || "";
   var sel = document.getElementById("scopeSelect");
@@ -157,8 +176,10 @@ async function loadScopes() {
 
 /* ---------- 页面渲染 ---------- */
 function render() {
+  destroyStarMap();
   if (state.tab === "overview") return renderOverview();
   if (state.tab === "memories") return renderMemories();
+  if (state.tab === "health") return renderHealth();
   if (state.tab === "profile") return renderProfile();
   if (state.tab === "affection") return renderAffection();
   if (state.tab === "config") return renderConfig();
@@ -166,9 +187,22 @@ function render() {
 
 async function renderOverview() {
   setView('<div class="empty">加载中…</div>');
-  var stats = {}, trend = [];
-  try { stats = await apiGet("stats"); } catch (e) { showToast("统计加载失败：" + errText(e), "err"); }
-  trend = await buildTrend(14);
+  var stats = {}, trend = [], ov = {};
+  try {
+    if (state.overview) {
+      ov = state.overview;
+      state.overview = null;
+    } else {
+      ov = await apiGet("overview");
+    }
+    stats = ov.stats || {};
+    trend = ov.trend || [];
+    if (Array.isArray(ov.scopes)) state.scopes = ov.scopes;
+  } catch (e) {
+    showToast("总览加载失败：" + errText(e), "err");
+    try { stats = await apiGet("stats"); } catch (e2) {}
+    trend = await buildTrend(14);
+  }
   var cards = [
     ["记忆总数", stats.total_memories || 0, ""],
     ["总结记忆", stats.summary_count || 0, ""],
@@ -278,7 +312,11 @@ async function doImport(file) {
     async function () {
       try {
         var r = await apiPost("import", { data: data, mode: "merge" });
-        showToast("已导入 " + r.scopes + " 个作用域 / " + r.memories + " 条记忆", "ok");
+        var msg = "已导入 " + r.scopes + " 个作用域 / " + r.memories + " 条记忆";
+        if (r.affection_scopes) msg += " / " + r.affection_scopes + " 份好感度";
+        if (r.skipped) msg += "，跳过 " + r.skipped + " 条无效数据";
+        showToast(msg, r.skipped ? "warn" : "ok");
+        if (r.warnings && r.warnings.length) console.warn("导入警告", r.warnings);
         await loadScopes();
         render();
       } catch (e) { showToast("导入失败：" + errText(e), "err"); }
@@ -325,6 +363,77 @@ async function startRetryAll(scope) {
  * （confirm 直接返回 false 且不弹窗），表现为"点按钮没反应"。
  * 因此一律使用本页自绘的确认框，不用原生对话框。
  */
+function openRawMemoryDialog() {
+  var old = document.getElementById("rawMemDlg");
+  if (old) old.remove();
+  var mask = document.createElement("div");
+  mask.id = "rawMemDlg";
+  mask.className = "cfm-mask";
+  mask.innerHTML = '<div class="cfm-card" style="width:min(640px,92vw);max-width:640px">' +
+    '<h3 style="margin:0 0 9px">＋ 注入原始记忆</h3>' +
+    '<div class="cfg-hint" style="margin-bottom:9px">' +
+    "写入指定作用域的剧情原始事件。写入后即使新会话上下文很短、未达到检索门槛，也会无条件注入。" +
+    "</div>" +
+    '<div class="cfg-hint">目标作用域（可填未聊过的新作用域）</div>' +
+    '<input id="rawScope" type="text" class="prof-edit" placeholder="conversation:lark-xxx:..." style="min-height:36px;margin:5px 0 10px">' +
+    '<div class="cfg-hint">事件内容（每行一条；一行即一条原始记忆）</div>' +
+    '<textarea id="rawText" class="prof-edit" placeholder="例如：今天在旧书店门口捡到一把蓝色钥匙，约定明天再去。" style="min-height:130px;margin:5px 0 10px"></textarea>' +
+    '<div class="row" style="gap:8px;flex-wrap:wrap">' +
+    '<label class="cfg-hint">重要性 <select id="rawImp" style="margin-left:4px"><option value="2">2</option><option value="3">3</option><option value="4" selected>4</option><option value="5">5</option></select></label>' +
+    '<input id="rawTime" type="text" class="prof-edit" placeholder="剧情时间（可选）" style="min-height:34px;flex:1;min-width:150px">' +
+    '<input id="rawTags" type="text" class="prof-edit" placeholder="标签，逗号分隔（可选）" style="min-height:34px;flex:1;min-width:130px">' +
+    "</div>" +
+    '<div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;margin-top:14px">' +
+    '<label class="cfg-hint" style="display:flex;align-items:center;gap:5px;margin-right:auto;cursor:pointer" title="勾选后会调用当前默认模型润色，并把长段落拆成多条独立原始记忆；只保留事实，不改剧情">' +
+    '<input id="rawPolish" type="checkbox" style="width:16px;height:16px"> 使用 LLM 润色并拆分</label>' +
+    '<button class="btn" id="rawCancel">取消</button>' +
+    '<button class="btn btn-primary" id="rawSubmit">写入并强制注入</button>' +
+    "</div></div>";
+  document.body.appendChild(mask);
+  document.getElementById("rawScope").value = state.scope || "";
+  var cancel = function () { mask.remove(); };
+  document.getElementById("rawCancel").onclick = cancel;
+  mask.onclick = function (ev) { if (ev.target === mask) cancel(); };
+  document.getElementById("rawSubmit").onclick = async function () {
+    var btn = this;
+    var scope = String(document.getElementById("rawScope").value || "").trim();
+    var text = String(document.getElementById("rawText").value || "").trim();
+    var lines = text.split(/\r?\n/).map(function (x) { return x.trim(); }).filter(Boolean);
+    if (!scope) { showToast("请填写目标作用域", "err"); return; }
+    if (!lines.length) { showToast("请填写至少一条事件", "err"); return; }
+    btn.disabled = true;
+    try {
+      var r = await apiPost("raw/add", {
+        scope: scope,
+        items: lines.map(function (t) { return { text: t }; }),
+        importance: Number(document.getElementById("rawImp").value) || 4,
+        narrative_time: String(document.getElementById("rawTime").value || "").trim(),
+        tags: String(document.getElementById("rawTags").value || "").trim(),
+        polish: !!document.getElementById("rawPolish").checked
+      });
+      mask.remove();
+      await loadScopes();
+      if (state.scopes.some(function (x) { return x.scope_id === scope; })) state.scope = scope;
+      state.tab = "memories";
+      document.querySelectorAll(".tab").forEach(function (x) {
+        x.classList.toggle("active", x.getAttribute("data-tab") === "memories");
+      });
+      await renderMemories();
+      var okMsg = "已写入 " + (r.added || lines.length) + " 条原始记忆，将强制注入";
+      if (r.polished) okMsg += "（LLM 润色并拆分 " + r.polished + " 段 → " + (r.split_items || r.added) + " 条）";
+      if (r.polish_failed) {
+        okMsg += "（" + r.polish_failed + " 段润色失败";
+        if (r.fallback_pieces) okMsg += "，已按原文拆分 " + r.fallback_pieces + " 条";
+        okMsg += "）";
+      }
+      showToast(okMsg, "ok");
+    } catch (e) {
+      btn.disabled = false;
+      showToast("写入失败：" + errText(e), "err");
+    }
+  };
+}
+
 function askConfirm(message, onOk, okLabel, onCancel) {
   var box = document.getElementById("cfmBox");
   if (!box) {
@@ -489,7 +598,7 @@ function pollJobs() {
     }
     var jobs = (st && st.jobs) || {};
     var running = null;
-    ["reorg", "profile", "affection", "embed"].forEach(function (n) {
+    ["reorg", "profile", "affection", "embed", "reembed", "facts"].forEach(function (n) {
       var j = jobs[n];
       if (j && j.running && !running) running = { name: n, job: j };
     });
@@ -497,7 +606,7 @@ function pollJobs() {
 
     clearInterval(jobPoll); jobPoll = null;
     try {
-      ["embed", "profile", "reorg", "affection"].forEach(function (n) {
+      ["embed", "profile", "reorg", "affection", "reembed", "facts"].forEach(function (n) {
         var j = jobs[n];
         if (!j || !watchedJobs[n]) return;
         delete watchedJobs[n];
@@ -513,7 +622,7 @@ function pollJobs() {
   }, 1200);
 }
 
-var JOB_LABEL = { embed: "⚡ 批量补嵌", profile: "👤 重建画像", reorg: "🧩 重整记忆", affection: "❤️ AI 评估亲密度" };
+var JOB_LABEL = { embed: "⚡ 批量补嵌", reembed: "🧬 全量重嵌", facts: "🧩 事实索引", profile: "👤 重建画像", reorg: "🧩 重整记忆", affection: "❤️ AI 评估亲密度" };
 
 function showJobBar(name, st) {
   var bar = document.getElementById("jobBar");
@@ -614,7 +723,9 @@ async function buildTrend(days) {
 }
 
 async function renderMemories() {
+  destroyStarMap();
   if (!state.scope) { setView('<div class="empty">请先在上方选择一个作用域</div>'); return; }
+  if (state.memView === "star") { return renderStarMap(); }
   setView('<div class="empty">加载中…</div>');
   var d;
   try { d = await apiGet("memories", { scope: state.scope }); }
@@ -622,9 +733,15 @@ async function renderMemories() {
   state.mems = (d && d.memories) || [];
   state.hasBackup = !!(d && d.has_backup);
   state.reorgPending = (d && d.reorg_pending) || 0;
+  state.hormones = (d && d.hormones) || null;
+  state.sleepReport = (d && d.sleep) || null;
+  state.archivedCount = (d && d.archived_count) || 0;
   state.editingId = "";
+  try { state.story = await apiGet("story", { scope: state.scope }); }
+  catch (e) { state.story = null; }
   try { state.buffer = await apiGet("buffer", { scope: state.scope }); }
   catch (e) { state.buffer = null; }
+  if (state.memView === "timeline") { paintTimeline(); return; }
   paintMemList();
 }
 
@@ -648,7 +765,132 @@ function bufferPanelHtml() {
     '<div style="max-height:260px;overflow:auto;margin-top:9px">' + items + "</div></div>";
 }
 
+/* 神经调质慢状态：压力 / 亲近（来自插件目录下的 brain_hormone_* 状态） */
+function hormoneBarsHtml() {
+  var h = state.hormones;
+  if (!h) return "";
+  var stress = clampNum(Number(h.stress) || 0, 0, 1);
+  var bond = clampNum(Number(h.bond) || 0, 0, 1);
+  function bar(label, val, color, hint) {
+    return '<span class="hormone" title="' + esc(hint) + '">' + label +
+      '<span class="hbar"><i style="width:' + Math.round(val * 100) + "%;background:" + color + '"></i></span>' +
+      Math.round(val * 100) + "%</span>";
+  }
+  return '<div class="hormone-row">' +
+    bar("压力", stress, "#ff7a7a", "压力来自负性高唤醒事件，会缓慢衰减；压力高时更容易想起负性记忆") +
+    bar("亲近", bond, "#ffc46b", "亲近来自正性高唤醒事件，会缓慢衰减；亲近高时更容易想起正性记忆") +
+    "</div>";
+}
+
+/* 记忆时间线：按叙事日期归组；旧记忆没有 narrative_date 时按记录时间归组 */
+function timelineDateKey(m) {
+  var nd = String(m.narrative_date || "").trim();
+  if (/^\d{4}(-\d{2})?(-\d{2})?$/.test(nd)) return nd;
+  var ts = Number(m.timestamp) || 0;
+  return ts ? fmtTime(ts).slice(0, 10) : "未知日期";
+}
+
+function narrativeLabel(m) {
+  var nt = String(m.narrative_time || "").trim();
+  var nd = String(m.narrative_date || "").trim();
+  var na = String(m.narrative_at || "").trim();
+  if (na && na.indexOf("T") >= 0) {
+    var parts = na.split("T");
+    nd = nd || parts[0];
+    var tod = parts[1] || "";
+    if (tod && nt.indexOf(tod) < 0) nt = (nt ? nt + " " : "") + tod;
+  }
+  if (nt && nd) return nt + " → " + nd;
+  return nd || nt;
+}
+
+function paintTimeline() {
+  var all = state.mems || [];
+  if (!all.length) {
+    var restoreBtn = state.hasBackup
+      ? '<div class="prof-actions" style="margin-top:12px">' +
+        '<button class="btn btn-primary" id="restoreBtn" title="从清空/迁移前的自动备份恢复">↩ 回滚到备份</button></div>'
+      : "";
+    setView(storyStatusHtml() + memViewToggleHtml() + '<div class="panel"><div class="empty" style="margin:0">' +
+      "该作用域暂无记忆，时间线为空。" + "</div>" + restoreBtn + "</div>");
+    bindMemViewToggle();
+    var rb = document.getElementById("restoreBtn");
+    if (rb) rb.onclick = function () { restoreBackup(state.scope); };
+    return;
+  }
+
+  var groups = {};
+  all.forEach(function (m) {
+    var key = timelineDateKey(m);
+    (groups[key] = groups[key] || []).push(m);
+  });
+  var keys = Object.keys(groups).sort().reverse();
+  var html = keys.map(function (key) {
+    var items = groups[key].slice().sort(function (a, b) {
+      return (Number(b.timestamp) || 0) - (Number(a.timestamp) || 0);
+    });
+    var cards = items.map(function (m) {
+      var badge = m.type === "summary"
+        ? '<span class="badge summary">总结</span>' : '<span class="badge">原始</span>';
+      var fail = m._embed_failed ? '<span class="badge fail">嵌入失败</span>' : "";
+      var imp = '<span class="badge imp">重要 ' + esc(m.importance || 3) + "</span>";
+      var nt = narrativeLabel(m);
+      var arch = m.archived ? '<span class="badge">已归档</span>' : "";
+      var ev = Number(m.evidence_count || 1);
+      var stable = ev >= 2 ? '<span class="badge stable">稳定×' + ev + "</span>" : "";
+      var tags = (m.tags || []).map(function (t) {
+        return '<span class="tag">' + esc(t) + "</span>";
+      }).join("");
+      return '<div class="mem tl-item' + (m.archived ? " archived" : "") + '">' +
+        '<div class="mem-head">' + badge + fail + arch + stable + imp +
+          '<span class="mem-time">' + esc(fmtTime(m.timestamp)) + "</span></div>" +
+        '<div class="mem-text">' + esc(m.text || "") + "</div>" +
+        (nt ? '<div class="cfg-hint" style="margin-top:5px">叙事时间：' + esc(nt) + "</div>" : "") +
+        (tags ? '<div class="mem-tags">' + tags + "</div>" : "") +
+        "</div>";
+    }).join("");
+    return '<div class="tl-group"><div class="tl-date">' + esc(key) + "</div>" +
+      '<div class="tl-items">' + cards + "</div></div>";
+  }).join("");
+
+  setView(storyStatusHtml() + memViewToggleHtml() + bufferPanelHtml() +
+    '<div class="panel"><div class="row" style="flex-wrap:wrap;gap:8px">' +
+      '<div style="flex:1;min-width:160px"><div style="font-weight:600">🗓 记忆时间线</div>' +
+      '<div class="cfg-hint">共 ' + all.length + " 条；按叙事日期倒序，旧记忆按记录时间归组</div></div>" +
+      '<button class="btn btn-sm" id="sleepBtn" title="合并近重复、归档低价值记忆（不删除，可恢复）">🌙 睡眠整理</button>' +
+    "</div>" +
+    '<div class="cfg-hint" style="margin-top:4px">' + sleepHintHtml() + "</div>" +
+    '<div class="timeline">' + html + "</div></div>");
+  bindMemToolbar();
+}
+
+function sleepHintHtml() {
+  var r = state.sleepReport;
+  if (!r || !r.at) return "🌙 睡眠整理：尚未运行";
+  var bits = [];
+  if (r.merged) bits.push("合并 " + r.merged);
+  if (r.archived) bits.push("归档 " + r.archived);
+  if (!bits.length) bits.push("无需整理");
+  return "🌙 上次整理：" + bits.join(" / ") + " · " + esc(fmtTime(r.at)) +
+    (state.archivedCount ? " · 已归档 " + state.archivedCount : "");
+}
+
 /* 记忆列表：客户端搜索 / 类型筛选 / 仅看失败（即时响应，无需往返） */
+function storyStatusHtml() {
+  var s = state.story;
+  if (!s) return "";
+  var mode = s.mode || "auto";
+  var date = s.date || s.latest_date || "";
+  var time = s.time || s.latest_time || "";
+  return '<div class="panel" style="margin-bottom:11px">' +
+    '<div class="row" style="flex-wrap:wrap;gap:9px">' +
+    '<span style="flex:1">🕰️ 故事时间：<b>' + esc(date || "未设置") + (time ? " " + esc(time) : "") + "</b>" +
+    '　<span class="cfg-hint">模式：' + esc(mode) + "</span></span>" +
+    '<button class="btn btn-sm" id="storyRefresh" title="重新读取故事时间">刷新</button>' +
+    "</div>" +
+    '<div class="cfg-hint" style="margin-top:6px">用 /ltm_time set 2026-12-25、/ltm_time real、/ltm_time reset 控制</div></div>';
+}
+
 function paintMemList() {
   var all = state.mems || [];
   if (!all.length) {
@@ -660,8 +902,9 @@ function paintMemList() {
     var tip = state.hasBackup
       ? "检测到该作用域在清空/迁移前留下的备份，可点下方按钮恢复。"
       : "如果记忆是被「迁移」到了别的作用域，请先在上方下拉框切到那个作用域查看。";
-    setView('<div class="panel"><div class="empty" style="margin:0">该作用域暂无记忆。<br>' +
+    setView(storyStatusHtml() + memViewToggleHtml() + '<div class="panel"><div class="empty" style="margin:0">该作用域暂无记忆。<br>' +
       esc(tip) + "</div>" + restoreBtn + "</div>");
+    bindMemViewToggle();
     var rb0 = document.getElementById("restoreBtn");
     if (rb0) rb0.onclick = function () { restoreBackup(state.scope); };
     return;
@@ -676,7 +919,7 @@ function paintMemList() {
   });
   var failedAll = all.filter(function (m) { return m._embed_failed; }).length;
 
-  var toolbar = bufferPanelHtml() + '<div class="panel" style="margin-bottom:11px">' +
+  var toolbar = storyStatusHtml() + memViewToggleHtml() + bufferPanelHtml() + '<div class="panel" style="margin-bottom:11px">' +
     '<div class="row" style="flex-wrap:wrap;gap:8px">' +
     '<input type="text" id="memSearch" placeholder="🔍 搜索记忆内容…" value="' + esc(f.q) + '" style="flex:1;min-width:180px">' +
     '<select id="memType"><option value="">全部类型</option>' +
@@ -691,11 +934,14 @@ function paintMemList() {
     (failedAll ? '<button class="btn btn-sm btn-primary" id="retryScopeFailed">⚡ 补嵌本作用域失败项（' + failedAll + "）</button>" +
       '<button class="btn btn-sm btn-danger" id="delScopeFailed">🗑 删除失败项</button>' : "") +
     '<button class="btn btn-sm" id="reorgBtn" title="用 LLM 合并同话题碎片、拆分混合话题">🧩 重整记忆</button>' +
+    '<button class="btn btn-sm" id="sleepBtn" title="合并近重复、归档低价值记忆（不删除，可恢复；不调用 LLM）">🌙 睡眠整理</button>' +
     (state.reorgPending ? '<button class="btn btn-sm btn-primary" id="reorgRetryBtn" title="只重跑上次失败的批次，不会影响已合并好的记忆">🔁 重试失败批次（' + state.reorgPending + '）</button>' : "") +
     '<button class="btn btn-sm" id="migBtn" title="把记忆整体迁移到另一个作用域（如从 user 迁到某个对话）">📤 迁移到…</button>' +
     (state.hasBackup ? '<button class="btn btn-sm" id="restoreBtn" title="回到重整/清空/迁移前的备份">↩ 回滚到备份</button>' : "") +
     "</div>" +
-    '<div class="cfg-hint" style="margin-top:7px">作用域：<code class="mono">' + esc(state.scope) + "</code></div></div>";
+    '<div class="cfg-hint" style="margin-top:7px">作用域：<code class="mono">' + esc(state.scope) + "</code></div>" +
+    '<div class="cfg-hint" style="margin-top:4px">' + sleepHintHtml() + "</div>" +
+    hormoneBarsHtml() + "</div>";
 
   if (!list.length) {
     setView(toolbar + '<div class="empty">没有符合筛选条件的记忆。</div>');
@@ -703,11 +949,14 @@ function paintMemList() {
     return;
   }
   var html = list.map(function (m) {
-    var badge = m.type === "summary" ? '<span class="badge summary">总结</span>' : '<span class="badge">原始</span>';
+    var badge = m.type === "summary" ? '<span class="badge summary">总结</span>' : (m.raw_memory ? '<span class="badge stable">原始记忆 · 强制注入</span>' : '<span class="badge">原始</span>');
     var fail = m._embed_failed ? '<span class="badge fail">嵌入失败</span>' : "";
     var imp = '<span class="badge imp">重要 ' + (m.importance || 3) + "</span>";
     var tags = (m.tags || []).map(function (t) { return '<span class="tag">' + esc(t) + "</span>"; }).join("");
-    var head = '<div class="mem-head">' + badge + fail + imp +
+    var arch = m.archived ? '<span class="badge">已归档</span>' : "";
+    var ev = Number(m.evidence_count || 1);
+    var stable = ev >= 2 ? '<span class="badge stable">稳定×' + ev + "</span>" : "";
+    var head = '<div class="mem-head">' + badge + fail + arch + stable + imp +
       '<span class="mem-time">' + esc(fmtTime(m.timestamp)) + "</span></div>";
     if (state.editingId === m.id) {
       var opts = [1, 2, 3, 4, 5].map(function (v) {
@@ -724,9 +973,16 @@ function paintMemList() {
     var acts = "";
     acts += '<button class="btn btn-sm" data-act="edit" data-id="' + esc(m.id) + '">✏️ 编辑</button>';
     if (m._embed_failed) acts += '<button class="btn btn-sm" data-act="retry" data-id="' + esc(m.id) + '">↻ 重新嵌入</button>';
+    if (m.archived) {
+      acts += '<button class="btn btn-sm" data-act="unarchive" data-id="' + esc(m.id) + '">↩ 恢复</button>';
+    } else {
+      acts += '<button class="btn btn-sm" data-act="archive" data-id="' + esc(m.id) + '">📦 归档</button>';
+    }
     acts += '<button class="btn btn-sm btn-danger" data-act="del" data-id="' + esc(m.id) + '">删除</button>';
-    return '<div class="mem">' + head +
+    var nt = narrativeLabel(m);
+    return '<div class="mem' + (m.archived ? " archived" : "") + '">' + head +
       '<div class="mem-text">' + esc(m.text) + "</div>" +
+      (nt ? '<div class="cfg-hint" style="margin-top:5px">叙事时间：' + esc(nt) + "</div>" : "") +
       (tags ? '<div class="mem-tags">' + tags + "</div>" : "") +
       '<div class="mem-acts">' + acts + "</div></div>";
   }).join("");
@@ -734,11 +990,48 @@ function paintMemList() {
   bindMemToolbar();
 }
 
+async function runSleep() {
+  if (!state.scope) return;
+  askConfirm("睡眠整理会合并近重复记忆，并把长期不用的低价值记忆归档（不删除，可在列表恢复）。继续？", async function () {
+    var btn = document.getElementById("sleepBtn");
+    if (btn) btn.disabled = true;
+    showToast("正在睡眠整理，请稍候…", "ok");
+    try {
+      var r = await apiPost("memories/sleep", { scope: state.scope });
+      var msg = "睡眠整理完成：合并 " + (r.merged || 0) + " 条 / 归档 " + (r.archived || 0) + " 条";
+      showToast(msg, "ok");
+      await renderMemories();
+    } catch (e) {
+      showToast("睡眠整理失败：" + errText(e), "err");
+      if (btn) btn.disabled = false;
+    }
+  }, "开始整理");
+}
+
 function bindMemToolbar() {
+  bindMemViewToggle();
+  var sr = document.getElementById("storyRefresh");
+  if (sr) sr.onclick = function () { renderMemories(); };
   var bt = document.getElementById("bufToggle");
-  if (bt) bt.onclick = function () { state.bufferOpen = !state.bufferOpen; paintMemList(); };
+  if (bt) bt.onclick = function () {
+    state.bufferOpen = !state.bufferOpen;
+    if (state.memView === "timeline") paintTimeline(); else paintMemList();
+  };
   var s = document.getElementById("memSearch");
-  if (s) s.oninput = function () { state.filter.q = this.value; paintMemList(); refocusSearch(); };
+  if (s) s.oninput = function () {
+    var val = this.value;
+    var el = this;
+    clearTimeout(state.searchTimer);
+    // 输入防抖：别每敲一个字就重绘整个记忆列表
+    state.searchTimer = setTimeout(function () {
+      // 切走 tab 后不要再把记忆列表画回来
+      if (state.tab !== "memories" || state.memView !== "list") return;
+      state.filter.q = val;
+      var keepFocus = document.activeElement === el || document.activeElement === document.body;
+      paintMemList();
+      if (keepFocus) refocusSearch();
+    }, 120);
+  };
   var t = document.getElementById("memType");
   if (t) t.onchange = function () { state.filter.type = this.value; paintMemList(); };
   var fo = document.getElementById("memFailedOnly");
@@ -749,6 +1042,8 @@ function bindMemToolbar() {
   if (df) df.onclick = function () { deleteFailed(state.scope); };
   var rg = document.getElementById("reorgBtn");
   if (rg) rg.onclick = function () { reorganize(state.scope); };
+  var sl = document.getElementById("sleepBtn");
+  if (sl) sl.onclick = runSleep;
   var rb = document.getElementById("restoreBtn");
   if (rb) rb.onclick = function () { restoreBackup(state.scope); };
   var mg = document.getElementById("migBtn");
@@ -763,6 +1058,257 @@ function refocusSearch() {
   if (!s) return;
   s.focus();
   s.setSelectionRange(s.value.length, s.value.length);
+}
+
+/* ---------- 记忆视图切换：列表 / 3D 星图 ---------- */
+function memViewToggleHtml() {
+  var star = state.memView === "star";
+  var timeline = state.memView === "timeline";
+  return '<div class="panel" style="margin-bottom:11px">' +
+    '<div class="row" style="flex-wrap:wrap;gap:9px">' +
+    '<div style="flex:1;min-width:160px">' +
+    '<div style="font-weight:600">🧠 总结记忆</div>' +
+    '<div class="cfg-hint">' + (star
+      ? "拖拽旋转 · 滚轮缩放 · 点击光点查看记忆 · 双击复位"
+      : (timeline
+        ? "按叙事日期归组；旧记忆没有叙事日期时按记录时间归组"
+        : "列表：搜索 / 筛选 / 编辑 / 删除；切到「时间线」按日期浏览")) + "</div></div>" +
+    '<div class="seg">' +
+    '<button class="seg-btn' + (!star && !timeline ? " active" : "") + '" data-memview="list">列表</button>' +
+    '<button class="seg-btn' + (timeline ? " active" : "") + '" data-memview="timeline">时间线</button>' +
+    '<button class="seg-btn' + (star ? " active" : "") + '" data-memview="star">星图</button>' +
+    "</div></div></div>";
+}
+
+function bindMemViewToggle() {
+  var btns = document.querySelectorAll("[data-memview]");
+  for (var i = 0; i < btns.length; i++) {
+    btns[i].onclick = function () {
+      var v = this.getAttribute("data-memview");
+      if (!v || v === state.memView) return;
+      state.memView = v;
+      renderMemories();
+    };
+  }
+}
+
+function clampNum(v, a, b) { return v < a ? a : (v > b ? b : v); }
+
+function destroyStarMap() {
+  state.starToken += 1;                       // 让进行中的星图请求作废
+  if (state.starInst) {
+    try {
+      if (state.starInst.destroy) state.starInst.destroy();
+    } catch (e) { /* 忽略销毁异常 */ }
+    state.starInst = null;
+  }
+  state.starData = null;
+  document.body.classList.remove("star-mode");
+}
+
+/* ---------- 3D 记忆星图：全屏视角 ---------- */
+function starMode(on) {
+  if (on) document.body.classList.add("star-mode");
+  else document.body.classList.remove("star-mode");
+}
+
+function starScopeOptionsHtml() {
+  return (state.scopes || []).map(function (s) {
+    return '<option value="' + esc(s.scope_id) + '"' +
+      (s.scope_id === state.scope ? " selected" : "") + ">" +
+      esc(shortScope(s.scope_id)) + "（" + (s.memory_count || 0) + "）</option>";
+  }).join("");
+}
+
+function starScreenBarHtml(statLine) {
+  return '<div class="starmap-screen-bar">' +
+    '<span class="starmap-title">🌌 记忆星图</span>' +
+    '<span class="cfg-hint starmap-statline">' + esc(statLine || "") + "</span>" +
+    '<span class="spacer"></span>' +
+    '<select id="starScopeSel" class="scope star-scope" title="切换作用域">' +
+      starScopeOptionsHtml() + "</select>" +
+    '<div class="seg">' +
+      '<button class="seg-btn" data-memview="list">列表</button>' +
+      '<button class="seg-btn" data-memview="timeline">时间线</button>' +
+      '<button class="seg-btn active" data-memview="star">星图</button>' +
+    "</div>" +
+    '<button class="btn btn-sm" id="starAutoBtn">▶ 自动旋转</button>' +
+    '<button class="btn btn-sm" id="starZoomIn" title="放大">＋</button>' +
+    '<button class="btn btn-sm" id="starZoomOut" title="缩小">－</button>' +
+    '<button class="btn btn-sm" id="starResetBtn" title="复位视角">↺</button>' +
+  "</div>";
+}
+
+function bindStarChrome() {
+  var sel = document.getElementById("starScopeSel");
+  if (!sel) return;
+  sel.onchange = function () {
+    var v = this.value;
+    if (!v || v === state.scope) return;
+    state.scope = v;
+    var g = document.getElementById("scopeSelect");
+    if (g) g.value = v;
+    renderMemories();
+  };
+}
+
+function starEmptyHtml(msg) {
+  starMode(true);
+  return '<div class="starmap-screen">' + starScreenBarHtml("") +
+    '<div class="starmap-wrap"><div class="starmap-empty">' + esc(msg) + "</div></div></div>";
+}
+
+async function renderStarMap() {
+  starMode(true);
+  var token = ++state.starToken;
+  var cached = state.starCache[state.scope];
+  var d = null;
+  if (cached && Date.now() - cached.at < 60000) {
+    d = cached.data;
+  } else {
+    setView('<div class="starmap-screen">' + starScreenBarHtml("正在加载…") +
+      '<div class="starmap-wrap"><div class="starmap-empty">正在生成记忆星图…</div></div></div>');
+    bindMemViewToggle();
+    bindStarChrome();
+    try { d = await apiGet("starmap", { scope: state.scope }); }
+    catch (e) {
+      if (token !== state.starToken) return;
+      setView(starEmptyHtml("星图加载失败：" + errText(e)));
+      bindMemViewToggle();
+      bindStarChrome();
+      return;
+    }
+    if (token !== state.starToken) return;
+    state.starCache[state.scope] = { at: Date.now(), data: d };
+    var keys = Object.keys(state.starCache);
+    if (keys.length > 8) delete state.starCache[keys[0]];   // 少量 scope 的 LRU 兜底
+  }
+  if (token !== state.starToken) return;
+  state.starData = d;
+  var stats = (d && d.stats) || {};
+  var statLine = "共 " + (stats.total || 0) + " 条总结记忆" +
+    (stats.shown && stats.shown < (stats.total || 0) ? "（显示 " + stats.shown + " 条）" : "") +
+    " · 时间跨度 " + (stats.oldest_days || 0) + " 天" +
+    " · 平均重要度 " + (stats.avg_importance || "-");
+
+  setView('<div class="starmap-screen">' + starScreenBarHtml(statLine) +
+    '<div class="starmap-wrap" id="starMapWrap">' +
+      '<canvas id="starMapCanvas"></canvas>' +
+      '<div class="starmap-tip" id="starMapTip" hidden></div>' +
+      '<div class="starmap-legend">' +
+        '<span><i class="lg-ring"></i>半径 = 时间（越外越久）</span>' +
+        '<span><i class="lg-ramp" data-lg="ramp"></i>颜色 = 重要度 1→5</span>' +
+        '<span><i class="lg-dot" data-lg="dot1"></i>点大小 = 显著度</span>' +
+        '<span><i class="lg-dot" data-lg="dot2"></i>亮度 = 稳定度（越亮越难忘）</span>' +
+      "</div>" +
+      '<div class="starmap-hint">拖空白旋转 · 拖头像整体移动 · 滚轮缩放 · 点击光点 · 双击复位</div>' +
+      '<div class="starmap-detail" id="starMapDetail" hidden></div>' +
+    "</div></div>");
+  bindMemViewToggle();
+  bindStarChrome();
+
+  if (!window.MemoryStarMap) {
+    var wrap0 = document.getElementById("starMapWrap");
+    if (wrap0) wrap0.innerHTML = '<div class="starmap-empty">星图渲染器未加载（pages/memory/starmap.js 缺失）</div>';
+    return;
+  }
+  var canvas = document.getElementById("starMapCanvas");
+  var tipEl = document.getElementById("starMapTip");
+  d.avatar = d.avatar || { text: "记", hue: 220 };
+  state.starInst = window.MemoryStarMap.create(canvas, {
+    onHover: function (node, pos) {
+      if (!tipEl) return;
+      if (!node || !pos) { tipEl.hidden = true; return; }
+      tipEl.innerHTML = "<b>" + esc((node.text || "").slice(0, 60)) + "</b>" +
+        '<div class="cfg-hint" style="margin-top:4px">' + esc(fmtTime(node.ts)) +
+        " · 重要度 " + esc(node.importance || 3) +
+        " · " + esc(node.age_days || 0) + " 天前</div>";
+      tipEl.hidden = false;
+      var wrap = document.getElementById("starMapWrap");
+      var maxX = (wrap ? wrap.clientWidth : 480) - 250;
+      var maxY = (wrap ? wrap.clientHeight : 360) - 80;
+      tipEl.style.left = clampNum(pos.x + 14, 8, Math.max(8, maxX)) + "px";
+      tipEl.style.top = clampNum(pos.y + 12, 8, Math.max(8, maxY)) + "px";
+    },
+    onSelect: function (node) { showStarDetail(node); }
+  });
+  state.starInst.setData(d);
+  if (state.starInst.setStarStyle) state.starInst.setStarStyle(state.starStyle || "soft");
+  if (state.starInst.setTheme) state.starInst.setTheme(state.starTheme || "mono");
+  if (state.starInst.setSceneStyle) state.starInst.setSceneStyle(state.sceneStyle || "classic");
+  syncStarLegend();
+  bindStarTools();
+
+  if (!d.nodes || !d.nodes.length) {
+    var wrap1 = document.getElementById("starMapWrap");
+    if (wrap1) {
+      var empty = document.createElement("div");
+      empty.className = "starmap-empty";
+      empty.textContent = stats.total
+        ? "有 " + stats.total + " 条总结记忆，但没有可用的嵌入向量；到「总览 → 嵌入诊断」补嵌后即可按语义分布"
+        : "该作用域还没有总结记忆，先聊几句再来看星图";
+      wrap1.appendChild(empty);
+    }
+  }
+}
+
+function syncStarLegend() {
+  var pal = (state.starInst && state.starInst.getPalette)
+    ? state.starInst.getPalette()
+    : ["#58a6ff", "#39c5bb", "#ffd166", "#ff9f43", "#ff6b6b"];
+  var ramp = document.querySelector('[data-lg="ramp"]');
+  if (ramp) ramp.style.background = "linear-gradient(90deg," + pal.join(",") + ")";
+  var d1 = document.querySelector('[data-lg="dot1"]');
+  if (d1) d1.style.setProperty("--c", pal[1] || pal[0]);
+  var d2 = document.querySelector('[data-lg="dot2"]');
+  if (d2) d2.style.setProperty("--c", pal[3] || pal[0]);
+}
+
+function bindStarTools() {
+  var inst = state.starInst;
+  if (!inst) return;
+  var autoBtn = document.getElementById("starAutoBtn");
+  if (autoBtn) {
+    autoBtn.textContent = (inst.getAutoRotate && inst.getAutoRotate()) ? "⏸ 暂停旋转" : "▶ 自动旋转";
+    autoBtn.onclick = function () {
+      var on = inst.toggleAutoRotate ? inst.toggleAutoRotate() : true;
+      autoBtn.textContent = on ? "⏸ 暂停旋转" : "▶ 自动旋转";
+    };
+  }
+  var zi = document.getElementById("starZoomIn");
+  if (zi) zi.onclick = function () { inst.zoomBy(1.25); };
+  var zo = document.getElementById("starZoomOut");
+  if (zo) zo.onclick = function () { inst.zoomBy(0.8); };
+  var rb = document.getElementById("starResetBtn");
+  if (rb) rb.onclick = function () { inst.resetView(); };
+}
+
+function showStarDetail(node) {
+  var box = document.getElementById("starMapDetail");
+  if (!box || !node) return;
+  var tags = (node.tags || []).map(function (t) {
+    return '<span class="tag">' + esc(t) + "</span>";
+  }).join("");
+  box.hidden = false;
+  box.innerHTML = '<div class="row" style="align-items:flex-start;gap:12px">' +
+    '<div style="flex:1;min-width:0">' +
+      '<div class="mem-head">' +
+        '<span class="badge summary">总结</span>' +
+        '<span class="badge imp">重要 ' + esc(node.importance || 3) + "</span>" +
+        '<span class="mem-time">' + esc(fmtTime(node.ts)) + "</span>" +
+      "</div>" +
+      '<div class="mem-text">' + esc(node.text || "") + "</div>" +
+      (tags ? '<div class="mem-tags">' + tags + "</div>" : "") +
+      '<div class="cfg-hint" style="margin-top:7px">' +
+        esc(node.age_days || 0) + " 天前 · 显著度 " + esc(node.salience || 0) +
+        " · 稳定度 " + esc(node.stability || 0) + " 天" +
+        " · 被想起 " + esc(node.access_count || 0) + " 次" +
+      "</div>" +
+    "</div>" +
+    '<button class="btn btn-sm" id="starDetailClose">关闭</button>' +
+  "</div>";
+  var cb = document.getElementById("starDetailClose");
+  if (cb) cb.onclick = function () { box.hidden = true; };
 }
 
 async function renderProfile() {
@@ -803,6 +1349,89 @@ async function renderProfile() {
       } catch (e) { showToast("清除失败：" + errText(e), "err"); }
     }, "清除");
   };
+}
+
+async function renderHealth() {
+  if (!state.scope) { setView('<div class="empty">请先选择一个作用域</div>'); return; }
+  setView('<div class="empty">加载中…</div>');
+  var d, info = {};
+  try { d = await apiGet("health", { scope: state.scope }); }
+  catch (e) { setView('<div class="empty">加载失败：' + esc(errText(e)) + "</div>"); return; }
+  try { info = await apiGet("embed/info"); } catch (e) { info = {}; }
+  var h = (d && d.health) || {};
+  var cards = [
+    ["健康分", h.score != null ? h.score : "—"],
+    ["总记忆", h.total || 0],
+    ["活跃 / 归档", (h.active || 0) + " / " + (h.archived || 0)],
+    ["有向量", h.with_embedding || 0],
+    ["有事实索引", h.with_facts || 0],
+    ["缺向量", h.missing_embedding || 0],
+    ["嵌入失败", h.embed_failed || 0],
+    ["平均长度", (h.avg_length || 0) + " 字"],
+    ["最长记忆", (h.max_length || 0) + " 字"],
+    ["近重复簇", h.duplicate_clusters || 0],
+    ["可归档候选", h.archivable || 0]
+  ].map(function (c) {
+    var warn = c[0] === "缺向量" || c[0] === "嵌入失败" || c[0] === "近重复簇";
+    return '<div class="card"><div class="num" style="' + ((warn && c[1]) ? "color:var(--warn)" : "") +
+      '">' + esc(c[1]) + '</div><div class="lbl">' + esc(c[0]) + "</div></div>";
+  }).join("");
+  var dims = Object.keys(h.dims || {}).map(function (k) { return k + " 维：" + h.dims[k]; }).join(" · ");
+  var issues = (h.issues || []).map(function (x) { return "<li>" + esc(x) + "</li>"; }).join("");
+  var sleep = h.sleep || {};
+  var sleepText = sleep.at ? ("上次整理：合并 " + (sleep.merged || 0) + " / 归档 " + (sleep.archived || 0)) : "尚未运行";
+  var html = '<div class="cards">' + cards + "</div>" +
+    '<div class="panel" style="margin-bottom:11px"><div style="font-weight:600;margin-bottom:6px">🩺 健康问题</div>' +
+      (issues ? '<ul class="cfg-hint" style="margin:0;padding-left:20px">' + issues + "</ul>" :
+        '<div class="cfg-hint">没有发现明显问题。</div>') +
+      '<div class="cfg-hint" style="margin-top:8px">最长/平均长度按原始文本计算；缺向量和嵌入失败会直接影响语义检索。</div></div>' +
+    '<div class="panel"><div style="font-weight:600">🧬 Embedding 与重嵌</div>' +
+      '<div class="cfg-hint" style="margin-top:6px">Provider：' + esc(info.provider_id || info.class_name || "—") +
+        " · 维度：" + esc(dims || (info.dim || "未知")) + "</div>" +
+      '<div class="cfg-hint" style="margin-top:3px">睡眠整理：' + esc(sleepText) + "</div>" +
+      '<div class="cfg-hint" style="margin-top:3px">换 embedding 模型后，旧向量会和新模型不兼容，需要全量重嵌。重嵌前会自动备份当前作用域。</div>' +
+      '<div class="prof-actions" style="margin-top:10px">' +
+        '<button class="btn" id="factIndexBtn">🧩 补齐事实索引</button>' +
+        '<button class="btn btn-primary" id="reembedScopeBtn">🔄 重嵌当前作用域</button>' +
+        '<button class="btn" id="reembedAllBtn">🌐 重嵌全部作用域</button>' +
+      "</div></div>";
+  setView(html);
+  var b0 = document.getElementById("factIndexBtn");
+  if (b0) b0.onclick = function () { startFactIndex(state.scope); };
+  var b1 = document.getElementById("reembedScopeBtn");
+  if (b1) b1.onclick = function () { startReembed(state.scope); };
+  var b2 = document.getElementById("reembedAllBtn");
+  if (b2) b2.onclick = function () { startReembed(""); };
+}
+
+function startFactIndex(scope) {
+  if (!scope) return;
+  askConfirm("为当前作用域的旧记忆补齐「事实级」索引？新记忆写入时会自动建立，这一步只影响历史数据。", async function () {
+    var btn = document.getElementById("factIndexBtn");
+    if (btn) btn.disabled = true;
+    try {
+      var r = await apiPost("memories/fact-index", { scope: scope });
+      if (!r.started) { showToast(r.msg || "没有需要处理的记忆", "ok"); if (btn) btn.disabled = false; return; }
+      showToast("已开始补齐事实索引，共 " + r.total + " 条记忆…", "ok");
+      watchJob("facts");
+    } catch (e) {
+      showToast("启动事实索引失败：" + errText(e), "err");
+      if (btn) btn.disabled = false;
+    }
+  });
+}
+
+function startReembed(scope) {  var label = scope ? "当前作用域" : "全部作用域";
+  askConfirm("将对" + label + "的所有记忆重新生成 embedding。换模型后这是必要的；过程会后台运行并先备份，继续？", async function () {
+    try {
+      var r = await apiPost("reembed", { scope: scope || "" });
+      if (!r.started) { showToast(r.msg || "没有需要重嵌的记忆", "ok"); return; }
+      showToast("已开始重嵌 " + r.total + " 条记忆…", "ok");
+      watchJob("reembed");
+    } catch (e) {
+      showToast("启动重嵌失败：" + errText(e), "err");
+    }
+  });
 }
 
 async function renderAffection() {
@@ -912,12 +1541,14 @@ var CFG_FIELDS = [
     hint: "仅在 enable_rerank 开启时生效；留空即自动探测" },
   { k: "affection_level_thresholds", t: "json", label: "亲密度等级阈值",
     hint: "JSON 对象，各等级上限：nemesis_max / hostile_max / cold_max / stranger_max / acquaintance_max / friend_max / close_friend_max" },
+  { k: "memory_person", t: "select", label: "记忆与画像人称", opts: ["third", "first_third"],
+    hint: "third=用户/助手；first_third=用户用「他/她」、角色/助手用「你」（与人格提示词的你一致）。只影响之后新生成的总结与画像" },
   { k: "memory_scope", t: "select", label: "记忆隔离范围", opts: ["conversation", "user", "group_user", "user_bot"],
     hint: "conversation：每个对话独立记忆（推荐）；user：同一用户全部对话共享" },
   { k: "memory_limit", t: "int", label: "每作用域记忆上限", hint: "超出上限后按淘汰策略处理" },
   { k: "memory_eviction_strategy", t: "select", label: "记忆淘汰策略", opts: ["importance", "fifo"],
     hint: "importance=按留存价值（重要性+新鲜度）淘汰，推荐；fifo=淘汰最旧的（旧版行为）" },
-  { k: "retrieve_top_k", t: "int", label: "每次检索返回条数" },
+  { k: "retrieve_top_k", t: "int", label: "每次检索返回条数", hint: "默认 5；复合问题（住址+职业+计划）建议至少 4~5" },
   { k: "similarity_threshold", t: "float", label: "相似度阈值", hint: "0~1，越高越严格" },
   { k: "retrieve_diversity_lambda", t: "float", label: "检索多样性系数", hint: "1=只按相关性（可能召回多条同话题记忆），越小越分散；近重复记忆总会被剔除" },
   { k: "context_window_tokens", t: "int", label: "模型上下文窗口 (tokens)", hint: "0=自动检测" },
@@ -938,6 +1569,8 @@ var CFG_FIELDS = [
   { k: "memory_importance_enabled", t: "bool", label: "重要性评分" },
   { k: "memory_importance_weight", t: "float", label: "重要性权重" },
   { k: "memory_conflict_detection_enabled", t: "bool", label: "冲突自动合并" },
+  { k: "memory_conflict_similarity_threshold", t: "float", label: "冲突判断相似度",
+    hint: "0~1，默认 0.8；计划/偏好变更时越低越容易交给 LLM 判断是否更新" },
   { k: "chromadb_enabled", t: "bool", label: "启用 ChromaDB 后端", hint: "需 pip install chromadb" },
   { k: "profile_enabled", t: "bool", label: "启用用户画像" },
   { k: "profile_inject_position", t: "select", label: "画像注入位置", opts: ["extra_user_content", "system_prompt"] },
@@ -952,14 +1585,62 @@ var CFG_FIELDS = [
   { k: "affection_rule_eval_rounds", t: "int", label: "规则评估间隔轮数" },
   { k: "affection_difficulty_divisor", t: "float", label: "好感度难度除数", hint: "越大曲线越平缓（越容易涨）；200 时 score=100 仍有 50% 增速" },
   { k: "affection_inject_position", t: "select", label: "好感度注入位置", opts: ["extra_user_content", "system_prompt"] },
-  { k: "enable_rerank", t: "bool", label: "启用 Rerank 重排" }
+  { k: "enable_rerank", t: "bool", label: "启用 Rerank 重排" },
+  /* ---- 类脑记忆（v2.10.0） ---- */
+  { k: "brain_enabled", t: "bool", label: "类脑记忆总开关",
+    hint: "开启：越用越牢、会联想、有工作记忆；关闭：完全回退旧版行为（所有 brain_* 子项失效）" },
+  { k: "brain_forgetting_model", t: "select", label: "遗忘模型", opts: ["fsrs", "exp"],
+    hint: "fsrs=记忆稳定性模型（被反复想起的记忆更牢，推荐）；exp=旧版固定指数衰减" },
+  { k: "brain_access_boost", t: "float", label: "提取强化幅度",
+    hint: "每次被召回对稳定性的增益（0~1）。越久没想起再想起，强化越大（间隔效应）" },
+  { k: "brain_access_flush_seconds", t: "int", label: "提取强化落盘间隔 (秒)",
+    hint: "召回是高频操作，按此间隔合并写盘，避免每轮全量 KV 写" },
+  { k: "brain_salience_enabled", t: "bool", label: "编码显著性",
+    hint: "按「重要性 + 新颖度 + 情绪唤醒」打分；越出乎意料的新信息记得越牢" },
+  { k: "brain_amygdala_enabled", t: "bool", label: "杏仁核（情绪加权）",
+    hint: "总结时评估情绪唤醒/效价；高唤醒记忆更显著、更难遗忘。关闭后情绪恒为 0，完全回退旧行为" },
+  { k: "brain_amygdala_weight", t: "float", label: "情绪唤醒权重",
+    hint: "0~0.4，默认 0.2；越大情绪对显著度的影响越明显" },
+  { k: "brain_hormone_enabled", t: "bool", label: "神经调质（压力/亲近）",
+    hint: "压力/亲近慢状态：压力高时更易想起负性记忆，亲近高时更易想起正性记忆；关闭后回退旧行为" },
+  { k: "brain_hormone_weight", t: "float", label: "慢状态影响权重",
+    hint: "0~0.3，默认 0.12；越大压力/亲近对编码与召回的影响越明显" },
+  { k: "brain_hormone_stress_half_life_hours", t: "float", label: "压力半衰期 (小时)",
+    hint: "默认 6 小时；压力按此速度衰减" },
+  { k: "brain_hormone_bond_half_life_hours", t: "float", label: "亲近半衰期 (小时)",
+    hint: "默认 48 小时；亲近按此速度衰减" },
+  { k: "brain_sleep_enabled", t: "bool", label: "睡眠式记忆巩固",
+    hint: "后台按间隔合并近重复、归档低价值记忆（不删除，可恢复）；不发消息，不调用 LLM" },
+  { k: "brain_sleep_interval_hours", t: "float", label: "整理间隔 (小时)",
+    hint: "默认 24 小时；每个作用域单独计时" },
+  { k: "brain_sleep_duplicate_threshold", t: "float", label: "近重复阈值",
+    hint: "0.5~0.999，默认 0.94；越高越保守" },
+  { k: "brain_sleep_archive_days", t: "int", label: "归档天数",
+    hint: "超过 N 天且从未被召回的低价值记忆可归档；默认 120 天" },
+  { k: "brain_sleep_protect_importance", t: "int", label: "保护重要度",
+    hint: "重要度 ≥ 此值永不自动归档；默认 4" },
+  { k: "brain_link_enabled", t: "bool", label: "联想边（记忆网络）",
+    hint: "新记忆与相似/同标签旧记忆建立双向连接，供联想检索使用" },
+  { k: "brain_link_threshold", t: "float", label: "建边最低相似度", hint: "0~1；越低联想越丰富也越容易乱连" },
+  { k: "brain_link_cap", t: "int", label: "单条记忆最多联想边数", hint: "超出后淘汰最弱的边" },
+  { k: "brain_spread_enabled", t: "bool", label: "扩散激活检索",
+    hint: "向量命中当种子，沿联想边走 1~2 跳——这就是「由 A 想到 B」" },
+  { k: "brain_spread_hops", t: "int", label: "扩散跳数", hint: "1=直接相邻；2=允许 A→B→C；内部最多 3" },
+  { k: "brain_spread_decay", t: "float", label: "每跳激活衰减", hint: "0.5 = 每多一跳激活减半" },
+  { k: "brain_assoc_boost", t: "float", label: "联想/工作记忆加成",
+    hint: "激活最高的记忆检索分 ×(1+该值)。调大更跟着上下文走" },
+  { k: "brain_wm_enabled", t: "bool", label: "工作记忆",
+    hint: "最近被召回的记忆保留激活余温，下一轮检索获得加成，连续话题更连贯" },
+  { k: "brain_wm_capacity", t: "int", label: "工作记忆容量", hint: "槽位数，人脑约 4；建议 3~7" },
+  { k: "brain_wm_tau_minutes", t: "int", label: "工作记忆衰减 (分钟)", hint: "约每 τ 分钟激活衰减到 37%" }
 ];
 
 /* 配置项分组：按键名前缀自动归类，便于定位 */
 var CFG_GROUP_ORDER = ["🧠 记忆", "🔍 检索与注入", "📝 总结", "👤 用户画像",
-                       "❤️ 亲密度", "🔌 模型与 Provider", "⚙️ 其他"];
+                       "❤️ 亲密度", "🧬 类脑机制", "🔌 模型与 Provider", "⚙️ 其他"];
 
 function cfgGroup(k) {
+  if (k.indexOf("brain_") === 0) return "🧬 类脑机制";
   if (k.indexOf("affection") === 0) return "❤️ 亲密度";
   if (k.indexOf("profile") === 0) return "👤 用户画像";
   if (k.indexOf("summary") === 0 || k.indexOf("min_summary") === 0) return "📝 总结";
@@ -1084,7 +1765,7 @@ var RECOMMENDED_KEYS = [
   "affection_ema_alpha", "affection_difficulty_divisor", "affection_daily_cap",
   "affection_eval_cooldown_seconds", "profile_max_chars",
   "memory_eviction_strategy", "retrieve_diversity_lambda",
-  "summary_topic_boundary_enabled",
+  "summary_topic_boundary_enabled", "llm_timeout_seconds",
 ];
 
 function paintCfg() {
@@ -1199,6 +1880,9 @@ function bindEvents() {
     catch (e) { showToast("刷新失败：" + errText(e), "err"); }
   };
 
+  var rawAddBtn = document.getElementById("rawAddBtn");
+  if (rawAddBtn) rawAddBtn.onclick = openRawMemoryDialog;
+
   /* 记忆操作：事件委托（避免 inline onclick 引号转义问题） */
   document.getElementById("view").addEventListener("click", async function (ev) {
     var btn = ev.target.closest ? ev.target.closest("[data-act]") : null;
@@ -1246,6 +1930,17 @@ function bindEvents() {
         showToast("❌ 嵌入失败：" + errText(e), "err");
         btn.disabled = false;
       }
+    } else if (act === "archive" || act === "unarchive") {
+      try {
+        await apiPost("memories/archive", {
+          scope: state.scope, id: mid, archived: act === "archive"
+        });
+        showToast(act === "archive" ? "已归档，可在列表点「恢复」" : "已恢复", "ok");
+        await renderMemories();
+      } catch (e) {
+        showToast("操作失败：" + errText(e), "err");
+        btn.disabled = false;
+      }
     } else if (act === "del") {
       btn.disabled = false;  // 交给确认框，先恢复按钮状态
       askConfirm("确定删除这条记忆？该操作不可恢复。", async function () {
@@ -1272,7 +1967,14 @@ async function boot() {
   try { await bridge.ready(); } catch (e) { /* 拿不到上下文也继续 */ }
   bindEvents();
   try {
-    await loadScopes();
+    var preload = null;
+    if (state.tab === "overview") {
+      try {
+        preload = await apiGet("overview");
+        state.overview = preload;
+      } catch (e) { preload = null; }
+    }
+    await loadScopes(preload);
     render();
   } catch (e) {
     setView('<div class="empty">加载失败：' + esc(errText(e)) + "</div>");

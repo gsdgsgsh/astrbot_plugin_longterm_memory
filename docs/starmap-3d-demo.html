@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3D 记忆星图 · 本地演示</title>
+<style>
+  :root{
+    --bg:#03050c; --text:#e8ecf4; --dim:#93a0b8; --accent:#5b8cff; --border:#1d2739;
+    --surface:#0b1220;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%}
+  body{background:var(--bg);color:var(--text);overflow:hidden;
+    font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+  .app{height:100vh;display:flex;flex-direction:column}
+  .topbar{flex:0 0 auto;display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+    padding:7px 14px;background:rgba(5,9,17,.72);border-bottom:1px solid var(--border);
+    backdrop-filter:blur(8px);z-index:10}
+  .title{font-size:14px;font-weight:600;white-space:nowrap}
+  .dim{color:var(--dim);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .spacer{flex:1}
+  .tools{display:flex;gap:6px;flex-wrap:wrap}
+  button{font:inherit;color:var(--text);background:rgba(22,30,46,.9);border:1px solid #2a3648;
+    border-radius:8px;padding:4px 10px;font-size:12px;cursor:pointer}
+  button:hover{border-color:var(--accent)}
+  .topbar select{font:inherit;color:var(--text);background:rgba(22,30,46,.9);
+    border:1px solid #2a3648;border-radius:8px;padding:4px 8px;font-size:12px;outline:none}
+  .stage{position:relative;flex:1;min-height:0}
+  .stage canvas{display:block;width:100%;height:100%;cursor:grab;touch-action:none}
+  .stage canvas.dragging{cursor:grabbing}
+  .tip{position:absolute;z-index:6;max-width:240px;background:rgba(9,14,26,.92);border:1px solid rgba(120,160,220,.22);
+    border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.5;box-shadow:0 10px 26px rgba(0,0,0,.5);
+    pointer-events:none;backdrop-filter:blur(8px)}
+  .tip b{display:block;word-break:break-word}
+  .legend{position:absolute;left:12px;bottom:12px;z-index:4;display:flex;flex-wrap:wrap;gap:8px 16px;
+    max-width:calc(100% - 200px);padding:8px 12px;border-radius:8px;font-size:11px;color:var(--dim);
+    background:rgba(5,9,18,.55);border:1px solid rgba(120,160,220,.18);backdrop-filter:blur(6px)}
+  .legend span{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+  .dot{width:8px;height:8px;border-radius:50%;display:inline-block;box-shadow:0 0 6px var(--c)}
+  .ring{width:10px;height:10px;border-radius:50%;border:1px dashed var(--dim);display:inline-block}
+  .ramp{width:30px;height:8px;border-radius:999px;display:inline-block;
+    background:linear-gradient(90deg,#58a6ff,#39c5bb,#ffd166,#ff9f43,#ff6b6b)}
+  .hint{position:absolute;right:12px;bottom:12px;z-index:3;font-size:11px;color:var(--dim);opacity:.8;
+    pointer-events:none;text-shadow:0 1px 8px rgba(0,0,0,.7)}
+  .detail{position:absolute;top:12px;right:12px;bottom:12px;z-index:5;width:min(360px,46%);
+    overflow:auto;padding:13px;border-radius:10px;background:rgba(9,14,26,.86);
+    border:1px solid rgba(120,160,220,.22);box-shadow:0 12px 40px rgba(0,0,0,.5);
+    backdrop-filter:blur(10px)}
+  .detail .row{display:flex;gap:8px;align-items:flex-start}
+  .detail .body{flex:1;min-width:0}
+  .badge{font-size:11px;padding:1px 8px;border-radius:999px;border:1px solid #2a3648;color:var(--dim);white-space:nowrap}
+  .badge.imp{color:#fbbf24;border-color:rgba(251,191,36,.45)}
+  .detail .text{white-space:pre-wrap;word-break:break-word;margin-top:8px}
+  .detail .meta{margin-top:8px;font-size:11px;color:var(--dim);line-height:1.7}
+  .detail .close{flex:none}
+  code{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--accent)}
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <span class="title">🌌 3D 记忆星图</span>
+    <span class="dim" id="statLine"></span>
+    <span class="spacer"></span>
+    <span class="dim">本地演示 · 同一套渲染器</span>
+    <div class="tools">
+      <button id="autoBtn">▶ 自动旋转</button>
+      <button id="zoomIn">＋</button>
+      <button id="zoomOut">－</button>
+      <button id="resetBtn">↺ 复位</button>
+    </div>
+  </div>
+  <div class="stage" id="stage">
+    <canvas id="cv"></canvas>
+    <div class="tip" id="tip" hidden></div>
+    <div class="legend">
+      <span><i class="ring"></i>半径 = 时间（越外越久）</span>
+      <span><i class="ramp" data-lg="ramp"></i>颜色 = 重要度 1→5</span>
+      <span><i class="dot" data-lg="dot1"></i>点大小 = 显著度</span>
+      <span><i class="dot" data-lg="dot2"></i>亮度 = 稳定度</span>
+    </div>
+    <div class="hint">拖空白旋转 · 拖头像整体移动 · 滚轮缩放 · 点击光点 · 双击复位</div>
+    <div class="detail" id="detail" hidden></div>
+  </div>
+</div>
+
+<script src="../pages/memory/starmap.js"></script>
+<script>
+(function () {
+  "use strict";
+  var DAY = 86400;
+  var NOW = Date.now() / 1000;
+
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = a + 0x6D2B79F5 | 0;
+      var t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+  var rand = mulberry32(20261114);
+
+  var CLUSTERS = [
+    { name: "生活", dir: [0.9, 0.15, -0.35], texts: [
+      "用户喜欢猫，家里养了两只橘猫",
+      "用户周末常去滨江公园跑步，一般 6 公里",
+      "用户最近在学做咖啡，喜欢手冲",
+      "用户睡眠不太好，经常凌晨一点后睡",
+      "用户喜欢下雨天，说适合在家看书",
+      "用户阳台种了绿萝和多肉，长得不错",
+      "用户说自己做饭还行，会做番茄牛腩",
+      "用户想攒年假去一次云南" ] },
+    { name: "工作", dir: [-0.75, 0.35, 0.45], texts: [
+      "用户在上海做后端开发，主要用 Go 和 Python",
+      "用户最近在做一个内部数据平台项目",
+      "用户公司下个月要做年度述职",
+      "用户对代码评审比较严格，讨厌没有测试的提交",
+      "用户说最近需求变动频繁，有点累",
+      "用户连续加了两周班，吐槽节奏太快",
+      "用户想争取明年的晋升名额",
+      "用户每周三可以远程办公" ] },
+    { name: "家人", dir: [0.1, -0.85, 0.5], texts: [
+      "用户女儿生日是 5 月 12 日，喜欢艾莎公主",
+      "用户每周六给父母打电话",
+      "用户妈妈最近在学广场舞",
+      "用户说女儿马上要上小学了，在纠结学区",
+      "用户和爱人结婚七年，纪念日是 10 月 3 日",
+      "用户爸爸上个月做了体检，指标基本正常",
+      "用户春节打算回老家待一周",
+      "用户弟弟今年高考，家里有点紧张" ] },
+    { name: "兴趣", dir: [0.35, 0.6, 0.7], texts: [
+      "用户是科幻迷，最喜欢《三体》",
+      "用户最近在看《漫长的季节》，评价很高",
+      "用户喜欢周杰伦，会唱很多首",
+      "用户想学吉他，但一直没开始",
+      "用户收藏了很多独立游戏",
+      "用户最近在研究胶片摄影",
+      "用户周末去看了一个当代艺术展",
+      "用户说最喜欢《星际穿越》的配乐" ] },
+    { name: "学习", dir: [-0.4, -0.3, -0.85], texts: [
+      "用户正在准备雅思，目标 7 分",
+      "用户在读《认知觉醒》，说很有启发",
+      "用户报名了线上的算法课程",
+      "用户说想明年申请新加坡的硕士",
+      "用户每天背 50 个单词，已经坚持 40 天",
+      "用户在看一门公开课，讲分布式系统",
+      "用户有做读书笔记的习惯",
+      "用户想练口语，但找不到搭子" ] },
+    { name: "朋友", dir: [0.7, 0.7, -0.5], texts: [
+      "用户的大学室友下个月结婚",
+      "用户周四和同事聚餐，吃了火锅",
+      "用户帮朋友搬家，累了一天",
+      "用户和发小认识十五年了",
+      "用户周末常和朋友玩桌游",
+      "用户计划下个月去露营",
+      "用户朋友生日聚会定在周六",
+      "用户最近和老同学重新联系上了" ] },
+    { name: "健康", dir: [-0.6, -0.6, 0.2], texts: [
+      "用户上个月做了全身体检",
+      "用户想调整作息，尽量 12 点前睡",
+      "用户最近开始去健身房，一周三次",
+      "用户说胃不太好，不能吃太辣",
+      "用户提醒自己每天多喝水",
+      "用户在关注体脂率，想减 5 公斤",
+      "用户跑步后膝盖有点不舒服",
+      "用户颈椎不好，久坐会酸" ] }
+  ];
+
+  function normalize(v) {
+    var n = Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) || 1;
+    return [v[0] / n, v[1] / n, v[2] / n];
+  }
+
+  // 均匀球面方向：为了避免同簇记忆挤成"一块一块"，用均匀方向 + 轻微簇偏向
+  function randomUnit() {
+    var u = rand() * 2 - 1;
+    var t = rand() * Math.PI * 2;
+    var r = Math.sqrt(Math.max(0, 1 - u * u));
+    return [r * Math.cos(t), u, r * Math.sin(t)];
+  }
+
+  var nodes = [];
+  var MAX_AGE = 200;
+  var PER_CLUSTER = 18;
+  for (var c = 0; c < CLUSTERS.length; c++) {
+    var cl = CLUSTERS[c];
+    for (var k = 0; k < PER_CLUSTER; k++) {
+      var rd = randomUnit();
+      var dir = normalize([
+        cl.dir[0] * 0.8 + rd[0] * 1.25,
+        cl.dir[1] * 0.8 + rd[1] * 1.25,
+        cl.dir[2] * 0.8 + rd[2] * 1.25
+      ]);
+      var age = Math.pow(rand(), 0.85) * MAX_AGE;
+      var radius = 0.15 + 0.85 * Math.pow(age / MAX_AGE, 0.85);
+      radius += (rand() - 0.5) * 0.05;
+      radius = Math.max(0.15, Math.min(1.0, radius));
+      var imp = Math.min(5, 1 + Math.floor(Math.pow(rand(), 1.5) * 5));
+      var sal = 0.2 + rand() * 0.8;
+      var stab = 1 + rand() * 60;
+      nodes.push({
+        id: c + "_" + k,
+        text: cl.texts[k % cl.texts.length] +
+          (k >= cl.texts.length ? "（后来补充 " + (k - cl.texts.length + 1) + "）" : ""),
+        ts: NOW - age * DAY,
+        age_days: Math.round(age * 10) / 10,
+        importance: imp,
+        salience: Math.round(sal * 100) / 100,
+        stability: Math.round(stab * 10) / 10,
+        access_count: Math.floor(rand() * 8),
+        tags: [cl.name],
+        x: dir[0] * radius, y: dir[1] * radius, z: dir[2] * radius,
+        size: Math.round((0.55 + 0.9 * (imp - 1) / 4 + 0.35 * sal) * 1000) / 1000,
+        brightness: Math.round((0.35 + 0.65 * Math.min(1, stab / 45)) * 1000) / 1000
+      });
+    }
+  }
+
+  var data = {
+    projection: "pca3d",
+    nodes: nodes,
+    avatar: { text: "S", hue: 218 },
+    stats: {
+      total: nodes.length, shown: nodes.length, with_embedding: nodes.length,
+      newest_days: Math.min.apply(null, nodes.map(function (n) { return n.age_days; })),
+      oldest_days: Math.max.apply(null, nodes.map(function (n) { return n.age_days; })),
+      avg_importance: 3.0
+    }
+  };
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+  function fmtTime(ts) {
+    var d = new Date(ts * 1000);
+    var p = function (n) { return String(n).padStart(2, "0"); };
+    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate());
+  }
+
+  var stage = document.getElementById("stage");
+  var tip = document.getElementById("tip");
+  var detail = document.getElementById("detail");
+  var inst = window.MemoryStarMap.create(document.getElementById("cv"), {
+    onHover: function (node, pos) {
+      if (!node || !pos) { tip.hidden = true; return; }
+      tip.innerHTML = "<b>" + esc(node.text.slice(0, 46)) + "</b>" +
+        '<div class="dim" style="margin-top:4px">' + esc(fmtTime(node.ts)) +
+        " · 重要度 " + esc(node.importance) + " · " + esc(node.age_days) + " 天前</div>";
+      tip.hidden = false;
+      var maxX = stage.clientWidth - 250;
+      var maxY = stage.clientHeight - 80;
+      tip.style.left = Math.max(8, Math.min(pos.x + 14, maxX)) + "px";
+      tip.style.top = Math.max(8, Math.min(pos.y + 12, maxY)) + "px";
+    },
+    onSelect: function (node) {
+      if (!node) { detail.hidden = true; return; }
+      detail.hidden = false;
+      detail.innerHTML = '<div class="row">' +
+        '<div class="body">' +
+          '<div class="row" style="flex-wrap:wrap;gap:6px">' +
+            '<span class="badge imp">重要 ' + esc(node.importance) + "</span>" +
+            '<span class="badge">' + esc(fmtTime(node.ts)) + "</span>" +
+            '<span class="badge">' + esc(node.age_days) + " 天前</span>" +
+          "</div>" +
+          '<div class="text">' + esc(node.text) + "</div>" +
+          '<div class="meta">' + esc(node.tags.join(" · ")) +
+            " · 显著度 " + esc(node.salience) + " · 稳定度 " + esc(node.stability) +
+            " 天 · 被想起 " + esc(node.access_count) + " 次</div>" +
+        "</div>" +
+        '<button class="close" id="detailClose">关闭</button>' +
+      "</div>";
+      var cb = document.getElementById("detailClose");
+      if (cb) cb.onclick = function () { detail.hidden = true; };
+    }
+  });
+  inst.setData(data);
+  syncLegend();
+
+  function syncLegend() {
+    var pal = inst.getPalette ? inst.getPalette() : [];
+    var ramp = document.querySelector('[data-lg="ramp"]');
+    if (ramp && pal.length) ramp.style.background = "linear-gradient(90deg," + pal.join(",") + ")";
+    var d1 = document.querySelector('[data-lg="dot1"]');
+    if (d1 && pal.length) d1.style.setProperty("--c", pal[1] || pal[0]);
+    var d2 = document.querySelector('[data-lg="dot2"]');
+    if (d2 && pal.length) d2.style.setProperty("--c", pal[3] || pal[0]);
+  }
+
+  document.getElementById("statLine").textContent =
+    "共 " + nodes.length + " 条示例总结记忆 · 时间跨度 " + Math.round(data.stats.oldest_days) + " 天";
+  document.getElementById("autoBtn").onclick = function () {
+    var on = inst.toggleAutoRotate();
+    this.textContent = on ? "⏸ 暂停旋转" : "▶ 自动旋转";
+  };
+  document.getElementById("zoomIn").onclick = function () { inst.zoomBy(1.25); };
+  document.getElementById("zoomOut").onclick = function () { inst.zoomBy(0.8); };
+  document.getElementById("resetBtn").onclick = function () { inst.resetView(); };
+})();
+</script>
+</body>
+</html>
