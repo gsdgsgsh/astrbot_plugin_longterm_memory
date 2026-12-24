@@ -57,11 +57,8 @@
 - **故事时间状态**：每个作用域独立保存故事时钟与模式（auto/real/story）；支持 `/ltm_time set 2026-12-25 [20:30]`、`real`、`story`、`auto`、`reset`，以及 `/ltm_time_reanchor` 重算旧记忆。`auto` 会读取 AstrBot 配置中的 `provider_settings.datetime_system_prompt`（现实世界时间感知）：开启时按真实时间，关闭时按故事时间；显式 `real/story` 优先。角色扮演括号时间跳跃（三天后/次日/第二天）和节日偏移（圣诞节三天后/平安夜次日）都会写入剧情时间线
 - **睡眠式记忆巩固**：后台按间隔合并近重复总结、归档长期不用的低价值记忆（不删除，管理页可恢复）；重要记忆/敏感关键词/常被召回的记忆受保护。默认关闭，可手动点「🌙 睡眠整理」
 - **Chroma 索引自愈**：导入备份 / 回滚备份后，若启用 ChromaDB，会自动删除旧集合并按 KV 向量重建索引；缺向量的条目会提示补嵌
-- **Dashboard 插件页面**：管理界面并入 AstrBot Dashboard（总览/记忆/画像/好感度/配置），免独立端口与自建登录
+- **Dashboard 插件页面**：管理界面并入 AstrBot Dashboard（总览/记忆/画像/好感度/配置）
 
-### 历史上已移除的功能
-
-随机事件、AI 日记、记忆标签分类、多机器人覆盖、分段回复已移除以精简臃肿功能。
 
 ---
 
@@ -98,7 +95,7 @@
 
 **访问方式**：AstrBot Dashboard → 插件 → 长期记忆 → 打开「记忆管理」页面。
 
-页面以受限 iframe 形式嵌入 Dashboard，**登录鉴权完全由 Dashboard 负责**，因此本插件不再需要独立端口、访问令牌或 TOTP 两步验证。
+页面以受限 iframe 形式嵌入 Dashboard，**登录鉴权完全由 Dashboard 负责**。
 
 **管理功能**：
 - 📊 总览（统计卡片 / 近 14 天记忆增长折线 / 各作用域记忆量 / **嵌入诊断** / **一键重新嵌入全部**）
@@ -145,7 +142,7 @@
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `memory_scope` | `conversation` | 隔离策略：`conversation`（按对话隔离，推荐）/ `user` / `group_user` / `user_bot` |
-| `memory_person` | `third` | 新总结与画像的人称：`third`=用户/助手；`first_third`=用户用「他/她」、角色/助手用「你」（与人格提示词里的「你」一致；只影响之后新生成内容；旧值 `first_second` 兼容为 `first_third`） |
+| `memory_person` | `third` | 新总结与画像的人称：`third`=用户/助手；`first_third`=用户用「他/她」、角色/助手用「你」（与人格提示词里的「你」一致；只影响之后新生成内容） |
 | `memory_limit` | `500` | 每作用域最多记忆条数 |
 | `memory_eviction_strategy` | `importance` | 淘汰策略：`importance`=按留存价值（0.55×重要性+0.45×新鲜度，类型权重 总结1.0/原始0.6）淘汰，推荐；`fifo`=淘汰最旧的（旧版行为） |
 | `retrieve_top_k` | `5` | 每次检索返回数；复合问题建议 4~5 |
@@ -280,11 +277,6 @@ AI 会读取你的**实际互动记录**——累计次数与正负比例、最�
 
 > ⚠️ `fsrs` 模型的排序结果与旧版不同：从未被召回过的老记忆会略靠后，而反复被用到的记忆会明显更靠前——这是刻意设计（对应「间隔效应」）。
 > 另外，FSRS 的遗忘是**幂律**而非指数：老记忆不会像旧版那样被「几乎完全抹掉」，而是维持在较低的可提取性（更接近人脑）。如果你希望更激进地淘汰旧记忆，把 `brain_forgetting_model` 改回 `exp`。
-
-> ℹ️ 本插件已不再包含 WebUI 相关配置：`webui_enabled` / `webui_host` / `webui_port` / `webui_style` / `webui_token` / `totp_enabled`
-> 六个配置项**已移除**——管理界面并入 AstrBot Dashboard，鉴权由 Dashboard 统一负责。
-
----
 
 ---
 
